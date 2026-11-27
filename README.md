@@ -124,6 +124,25 @@ You need the [SEGGER J-Link software](https://www.segger.com/downloads/jlink/)
 target, and Node 18+. For the other backends, OpenOCD or `arm-none-eabi-gdb`
 instead.
 
+### Install this repository's release
+
+This repository distributes [Klievan/jlink-mcp](https://github.com/Klievan/jlink-mcp)
+under its original MIT license. Downloadable packages are available in
+[GitHub Releases](https://github.com/gjjisadog/jlink-mcp/releases).
+
+Install the bundled server without cloning or building the source:
+
+```bash
+npm install --global https://github.com/gjjisadog/jlink-mcp/releases/download/v0.8.0-install.1/jlink-mcp-0.8.0.tgz
+codex mcp add jlink-mcp -- jlink-mcp
+```
+
+The server uses stdio. Select your chip with `set_device` after connecting.
+Source-level debugging also needs `arm-none-eabi-gdb` on PATH, or its absolute
+path supplied through `GDB_PATH` in your MCP configuration.
+
+### Upstream installation options
+
 **Claude Code** — from the plugin marketplace. This brings the
 `embedded-debugging` skill along with the server, which is what stops an
 assistant guessing at your hardware:
