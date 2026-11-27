@@ -30,6 +30,8 @@ try {
     Copy-Item (Join-Path $work "node\$runtimeName\node.exe") (Join-Path $stage 'runtime\node.exe')
     Copy-Item (Join-Path $work "node\$runtimeName\LICENSE") (Join-Path $stage 'runtime\LICENSE')
     Copy-Item $bundle (Join-Path $stage 'app\standalone.js')
+    $metadata = @{ name = 'jlink-mcp'; version = $version; private = $true } | ConvertTo-Json
+    [IO.File]::WriteAllText((Join-Path $stage 'app\package.json'), $metadata, (New-Object Text.UTF8Encoding($false)))
     Copy-Item (Join-Path $root 'LICENSE') $stage
     Copy-Item (Join-Path $root 'packaging\windows\*') $stage
     [IO.File]::WriteAllText((Join-Path $stage 'runtime\VERSION'), "$NodeVersion`n")

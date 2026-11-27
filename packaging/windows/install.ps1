@@ -5,7 +5,7 @@ param(
 $ErrorActionPreference = 'Stop'
 $InstallDirectory = [IO.Path]::GetFullPath($InstallDirectory)
 
-foreach ($required in @('runtime\node.exe', 'app\standalone.js', 'LICENSE')) {
+foreach ($required in @('runtime\node.exe', 'app\standalone.js', 'app\package.json', 'LICENSE')) {
     if (-not (Test-Path (Join-Path $PSScriptRoot $required) -PathType Leaf)) {
         throw "Package file missing: $required. Extract the entire ZIP before installing."
     }

@@ -16,6 +16,9 @@ const transport = new StdioClientTransport({ command, args: [server], cwd: direc
 const client = new Client({ name: 'windows-offline-install-check', version: '1.0.0' });
 try {
   await client.connect(transport);
+  const sourcePackage = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8'));
+  assert.equal(client.getServerVersion().name, sourcePackage.name);
+  assert.equal(client.getServerVersion().version, sourcePackage.version);
   const { tools } = await client.listTools();
   assert.equal(tools.length, 48);
   const result = await client.callTool({ name: 'get_config', arguments: {} });
