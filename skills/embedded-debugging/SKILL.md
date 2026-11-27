@@ -15,7 +15,10 @@ reasoning about what the hardware "should" be doing instead of reading it.
 ## Before you debug anything: two files that change everything
 
 Most sessions are needlessly blind because these were never supplied. Check
-`get_config` at the start and ask for whichever is missing.
+`get_config` at the start and ask for whichever is missing. It reports
+`gdb.elfFile`, `svdPath`, `svdDevice`, `svdError`, and the last-known
+`gdb.targetState`. This query does not halt or read the target; execution
+state is the last event GDB observed, rather than a fresh hardware check.
 
 ### The ELF gives you names
 
@@ -129,6 +132,30 @@ was moving between the two reads.
 
 ## Workflows
 
+### Flash, stop in main, and inspect a variable
+
+Use the ELF from the build being flashed. Disconnect RTT before a workflow
+that needs the target to remain halted:
+
+```
+rtt_disconnect {}
+gdb_connect { elfFile: "build/firmware.elf" }
+gdb_load { elfFile: "build/firmware.elf", flash: true }
+reset { halt: true }
+set_breakpoint { symbol: "main" }
+resume {}
+gdb_wait { timeout: 5000 }
+read_variable { name: "motor_speed", maxChars: 1024 }
+```
+
+Check the stop reason and location before reading: an earlier breakpoint may
+have fired, and a timeout means the target is still running. `read_variable`
+accepts names, member paths and numeric indexes (`state.error`, `buffer[0]`),
+not arbitrary expressions or function calls. GDB limits arrays to 16 elements
+and nesting to 3 levels. `truncated` reports an additional text-length limit;
+the value can also contain GDB's own ellipses. An address-less variable reports
+`address: null`. Use `gdb_command` for advanced expressions.
+
 ### A crash
 ```
 diagnose_crash                    # halts, decodes CFSR/HFSR/DFSR, unwinds the frame
@@ -150,9 +177,14 @@ armed breakpoints (`clear_breakpoints`), a fault handler loop (PC inside your
 ### A peripheral behaving oddly
 ```
 list_peripherals { filter: "uart" }
+describe_register { peripheral: "UARTE0", register: "ENABLE" }
 read_peripheral { peripheral: "UARTE0" }
 decode_register { peripheral: "UARTE0", register: "ENABLE" }
 ```
+`describe_register` only consults the SVD, so it can find addresses and field
+definitions without a probe. Actual reads still use `read_peripheral` or
+`decode_register`.
+
 Compare what the registers say against what the code intended to write. The
 gap between the two is usually the bug — a clock left off, a pin not routed, a
 peripheral enabled before it was configured.

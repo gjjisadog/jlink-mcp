@@ -1,6 +1,6 @@
 # Windows x64 离线安装
 
-本包包含 Node.js Windows x64 运行时和已打包的 J-Link MCP 0.8.0（48 个工具）。
+本包包含 Node.js Windows x64 运行时和已打包的 J-Link MCP（50 个工具）。
 安装时无需联网、npm、预装 Node.js 或管理员权限。
 
 ## 安装
@@ -32,7 +32,7 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\install.ps1 -InstallDi
 ## 验证与限制
 
 Windows CI 会验证 PowerShell 5.1 安装、含空格及中文的安装路径、内置运行时启动、
-MCP 握手和 48 个工具发现。此验证不连接真实探针。
+MCP 握手和工具发现。此验证不连接真实探针。
 Windows 实板烧写和 GDB 运行中暂停/复位流程仍需硬件验证；离线打包不改变这些调试逻辑。
 
 升级前请停止正在使用本服务的 MCP 会话，避免覆盖被占用的运行时。

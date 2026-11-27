@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.9.0
+
+- Add `describe_register` for offline SVD addresses, widths, access, reset values and field enums.
+- Add `read_variable` for GDB variable paths, addresses, types and bounded values.
+- Allow function names in `set_breakpoint`, with explicit failures for unresolved symbols and running targets.
+- Include ELF/SVD paths and last-known GDB/RTT state in `get_config`; remember successful symbol loads for reconnects.
+- Quote ELF paths containing spaces and document a flash-to-main inspection workflow.
+- Inherit SVD register size, access and reset values from device/peripheral/cluster defaults.
+
 ## 0.8.0
 
 The first release built mostly by other people. Thanks to Dirk Van Haerenborgh

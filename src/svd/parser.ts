@@ -207,8 +207,19 @@ function expandDim(node: RawNode, baseName: string, baseOffset: number): Array<{
   }));
 }
 
+type RegisterProperties = Pick<SvdRegister, "size" | "access" | "resetValue">;
+
+// SVD properties inherit from device through peripheral and cluster to register.
+function registerProperties(node: RawNode, inherited: RegisterProperties): RegisterProperties {
+  return {
+    size: childNum(node, "size") ?? inherited.size,
+    access: childText(node, "access") ?? inherited.access,
+    resetValue: childNum(node, "resetvalue") ?? inherited.resetValue,
+  };
+}
+
 /** Walk registers and clusters, accumulating offsets. */
-function collectRegisters(container: RawNode, base: number, prefix: string): SvdRegister[] {
+function collectRegisters(container: RawNode, base: number, prefix: string, inherited: RegisterProperties): SvdRegister[] {
   const out: SvdRegister[] = [];
   for (const node of container.children) {
     if (node.tag === "register") {
@@ -219,9 +230,7 @@ function collectRegisters(container: RawNode, base: number, prefix: string): Svd
           name: prefix ? `${prefix}.${inst.name}` : inst.name,
           description: childText(node, "description"),
           address: base + inst.offset,
-          size: childNum(node, "size") ?? 32,
-          access: childText(node, "access"),
-          resetValue: childNum(node, "resetvalue"),
+          ...registerProperties(node, inherited),
           fields: parseFields(node),
         });
       }
@@ -230,7 +239,7 @@ function collectRegisters(container: RawNode, base: number, prefix: string): Svd
       const offset = childNum(node, "addressoffset") ?? 0;
       for (const inst of expandDim(node, name, offset)) {
         const clusterPrefix = prefix ? `${prefix}.${inst.name}` : inst.name;
-        out.push(...collectRegisters(node, base + inst.offset, clusterPrefix));
+        out.push(...collectRegisters(node, base + inst.offset, clusterPrefix, registerProperties(node, inherited)));
       }
     }
   }
@@ -271,7 +280,8 @@ export function parseSvd(filePath: string): SvdDevice {
       description: childText(p, "description") ?? childText(source, "description"),
       baseAddress: base,
       groupName: childText(p, "groupname") ?? childText(source, "groupname"),
-      registers: regsContainer ? collectRegisters(regsContainer, base, "") : [],
+      registers: regsContainer ? collectRegisters(regsContainer, base, "",
+        registerProperties(p, registerProperties(source, registerProperties(deviceNode, { size: 32 })))) : [],
     });
   }
 

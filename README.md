@@ -133,7 +133,7 @@ under its original MIT license. Downloadable packages are available in
 Install the bundled server without cloning or building the source:
 
 ```bash
-npm install --global https://github.com/gjjisadog/jlink-mcp/releases/download/v0.8.0-install.1/jlink-mcp-0.8.0.tgz
+npm install --global https://github.com/gjjisadog/jlink-mcp/releases/download/v0.9.0/jlink-mcp-0.9.0.tgz
 codex mcp add jlink-mcp -- jlink-mcp
 ```
 
@@ -143,8 +143,8 @@ path supplied through `GDB_PATH` in your MCP configuration.
 
 ### Windows x64 offline installer
 
-Download `jlink-mcp-0.8.0-windows-x64.zip` from the
-[Windows release](https://github.com/gjjisadog/jlink-mcp/releases/tag/v0.8.0-windows.1),
+Download `jlink-mcp-0.9.0-windows-x64.zip` from the
+[Windows release](https://github.com/gjjisadog/jlink-mcp/releases/tag/v0.9.0),
 extract it, and run `install.cmd`. The ZIP includes the Node.js runtime and
 bundled server, so installation needs no network access, npm, or administrator
 rights. It registers with Codex when the Codex CLI is available and also
@@ -217,7 +217,7 @@ note  SVD — not loaded, so peripheral reads stay raw hex. Set SVD_PATH to a CM
 You do not need your device's exact part number up front. `search_devices`
 searches all 9800 that J-Link supports, by part number, manufacturer, or core.
 
-## Tools (48)
+## Tools (50)
 
 ### Workflow Tools (start here)
 
@@ -234,7 +234,7 @@ searches all 9800 that J-Link supports, by part number, manufacturer, or core.
 | `list_devices` | Scan for connected probes and show the configured target |
 | `set_device` | Change the target device at runtime — no restart needed |
 | `set_serial_number` | Change the probe serial number at runtime (for multi-probe setups) |
-| `get_config` | Current probe, target device, and GDB server state |
+| `get_config` | Current target/probe, ELF/SVD paths, RTT and last-known GDB execution state; does not read the target |
 
 ### Device Control
 
@@ -254,6 +254,7 @@ as `svdFile`. Vendors publish one per part.
 | Tool | Description |
 |------|-------------|
 | `list_peripherals` | Every peripheral and base address on the chip |
+| `describe_register` | Register address, width, access, reset value and field enums from SVD; works without a probe |
 | `read_peripheral` | Read a peripheral's registers and decode each one's bit fields by name |
 | `decode_register` | Decode one register — read from the device, or interpret a value you already have |
 
@@ -265,6 +266,7 @@ as `svdFile`. Vendors publish one per part.
 | `write_memory` | Write 32-bit value to address |
 | `read_registers` | All CPU registers in compact format |
 | `read_register` | Read specific register (PC, SP, R0-R12, etc.) |
+| `read_variable` | Variable address, type and bounded value from GDB symbols; halt first |
 
 ### Flash
 
@@ -277,7 +279,7 @@ as `svdFile`. Vendors publish one per part.
 
 | Tool | Description |
 |------|-------------|
-| `set_breakpoint` | Set hardware breakpoint at address |
+| `set_breakpoint` | Set breakpoint by `address` or function `symbol` (exactly one); symbols require a halted GDB session |
 | `clear_breakpoints` | Clear all breakpoints |
 
 ### GDB Server
@@ -446,7 +448,7 @@ src/
 │   ├── blackmagic.ts   # Black Magic Probe implementation
 │   └── factory.ts      # Probe creation from config
 ├── mcp/
-│   ├── server.ts       # MCP server (45 tools, 4 resources, 4 prompts)
+│   ├── server.ts       # MCP server (50 tools, 4 resources, 4 prompts)
 │   └── standalone.ts   # Standalone entry (stdio transport)
 ├── rtt/
 │   └── rtt-client.ts   # RTT client with ANSI stripping + Zephyr log parsing

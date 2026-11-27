@@ -9,6 +9,10 @@ export interface GDBResponse {
   error?: string;
 }
 
+export interface VariableResponse extends GDBResponse {
+  variable?: { name: string; address: string | null; type: string; value: string; truncated: boolean };
+}
+
 /**
  * Persistent GDB client that connects to a running GDB server.
  * Maintains a long-lived arm-none-eabi-gdb process and sends commands
@@ -69,6 +73,7 @@ export class GDBClient {
    * "Starting target CPU...".
    */
   private targetRunning = false;
+  private symbolFile: string | null = null;
 
   /**
    * Commands GDB answers from its own symbol table, without touching the
@@ -230,6 +235,7 @@ export class GDBClient {
               if (connectResult.includes("Remote debugging") || connectResult.includes("connected") || connectResult.includes("stopped")) {
                 this.connected = true;
                 this.lastConnectParams = { host, port, elfFile };
+                this.symbolFile = elfFile ?? null;
                 // Asynchronous MI lets GDB accept commands while the target
                 // runs, and lets `interrupt` actually stop it. Without this,
                 // querying a running target blocks until our timeout and the
@@ -437,7 +443,12 @@ export class GDBClient {
 
   /** Load an ELF file for symbol-aware debugging */
   async loadSymbols(elfPath: string): Promise<GDBResponse> {
-    return this.command(`file ${elfPath}`);
+    const result = await this.command(`file ${JSON.stringify(elfPath)}`);
+    if (result.success) {
+      this.symbolFile = elfPath;
+      if (this.lastConnectParams) this.lastConnectParams.elfFile = elfPath;
+    }
+    return result;
   }
 
   /** Get a backtrace */
@@ -451,8 +462,35 @@ export class GDBClient {
   }
 
   /** Read a C variable by name (requires debug symbols) */
-  async readVariable(name: string): Promise<GDBResponse> {
-    return this.command(`print ${name}`);
+  async readVariable(name: string, maxChars: number = 2048): Promise<VariableResponse> {
+    // Restrict this convenience tool to variable paths; arbitrary GDB stays in gdb_command.
+    if (name.length > 256 || !/^[A-Za-z_]\w*(?:(?:::|\.|->)[A-Za-z_]\w*|\[\d+\])*$/.test(name)) {
+      return { success: false, output: "", error: "Use a variable name, member path or numeric array index; expressions and function calls are not supported." };
+    }
+    if (!Number.isInteger(maxChars) || maxChars < 128 || maxChars > 8192) {
+      return { success: false, output: "", error: "maxChars must be an integer between 128 and 8192." };
+    }
+    const type = await this.command(`whatis ${name}`);
+    if (!type.success) return type;
+    const address = await this.command(`print/x &(${name})`);
+    const value = await this.command(`print -elements 16 -max-depth 3 -- ${name}`);
+    if (!value.success) return value;
+    const text = value.output.replace(/^\$\d+\s*=\s*/, "").trim();
+    return {
+      ...value,
+      variable: {
+        name,
+        address: address.success ? address.output.match(/\b0x[\da-f]+\b/i)?.[0] ?? null : null,
+        type: type.output.replace(/^type\s*=\s*/, "").trim(),
+        value: text.slice(0, maxChars),
+        truncated: text.length > maxChars,
+      },
+    };
+  }
+
+  getStatus(): { connected: boolean; targetState: "running" | "halted" | "unknown"; elfFile: string | null } {
+    const connected = this.isConnected();
+    return { connected, targetState: connected ? (this.targetRunning ? "running" : "halted") : "unknown", elfFile: this.symbolFile };
   }
 
   /** Get recent command history */
@@ -519,6 +557,7 @@ export class GDBClient {
     this.pending = null;
     this.stopEvent = null;
     this.targetRunning = false;
+    this.symbolFile = null;
   }
 
   // ── Internal ─────────────────────────────────────────────────────

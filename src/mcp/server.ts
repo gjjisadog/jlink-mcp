@@ -771,6 +771,27 @@ export class JLinkMcpServer {
       }
     );
 
+    this.server.tool("describe_register",
+      "Describe a peripheral register's address, width, access, reset value and named fields from SVD. Does not read or halt the target; works without a probe.",
+      {
+        peripheral: z.string().describe("Peripheral name, e.g. 'UARTE0'"),
+        register: z.string().describe("Register name, including cluster or array suffix if needed, e.g. 'ENABLE' or 'INFO.PART'"),
+      },
+      async ({ peripheral, register }) => {
+        const why = this.svd.unavailableReason();
+        if (why) return { isError: true, content: [{ type: "text", text: `${why} Use set_svd_path to load the target's SVD.` }] };
+        const reg = this.svd.findRegister(peripheral, register);
+        if (!reg) return { isError: true, content: [{ type: "text", text:
+          `No register ${peripheral}.${register}. Use list_peripherals; matching registers: ${this.svd.suggestRegisters(peripheral, register).join(", ") || "none"}.` }] };
+        const hex = (n: number) => `0x${n.toString(16).toUpperCase().padStart(8, "0")}`;
+        return { content: [{ type: "text", text: JSON.stringify({
+          peripheral, register: reg.name, address: hex(reg.address), size: reg.size,
+          access: reg.access ?? null, resetValue: reg.resetValue === undefined ? null : hex(reg.resetValue),
+          description: reg.description ?? null, fields: reg.fields,
+        }, null, 2) }] };
+      }
+    );
+
     this.server.tool("read_peripheral",
       "Read every register of a peripheral from the target and decode each one's bit fields by name. This is read_memory plus the meaning of what was read.",
       {
@@ -868,12 +889,31 @@ export class JLinkMcpServer {
     // BREAKPOINTS
     // ═══════════════════════════════════════════════════════════════
 
-    this.server.tool("set_breakpoint", "Set a hardware breakpoint",
-      { address: z.string().describe("Hex address") },
-      async ({ address }) => {
-        const addr = parseInt(address, 16);
+    this.server.tool("set_breakpoint", "Set a breakpoint by hex address or function name (exactly one). Function names require GDB with matching ELF symbols and a halted target.",
+      {
+        address: z.string().optional().describe("Hex address"),
+        symbol: z.string().optional().describe("Function name, e.g. 'main' or 'HardFault_Handler'"),
+      },
+      async ({ address, symbol }) => {
+        if ((address === undefined) === (symbol === undefined) ||
+            (address !== undefined && !/^(?:0x)?[\da-f]{1,8}$/i.test(address)) ||
+            (symbol !== undefined && !/^[A-Za-z_]\w*(?:::[A-Za-z_]\w*)*$/.test(symbol))) {
+          return { isError: true, content: [{ type: "text", text: "Provide exactly one valid hex address or function name." }] };
+        }
         const g = this.requireDevice(); if (g) return g;
         await this.ensureGdbSession();
+        let addr = address === undefined ? undefined : parseInt(address, 16);
+        if (symbol !== undefined) {
+          if (!this.gdb.isConnected() || this.gdb.getStatus().targetState !== "halted") {
+            return { isError: true, content: [{ type: "text", text: "Function breakpoints need a halted GDB session. Use gdb_connect, gdb_load and halt first." }] };
+          }
+          const location = await this.gdb.command(`info address ${symbol}`, 5000);
+          const resolved = location.success ? location.output.match(/\b0x[\da-f]+\b/i)?.[0] : undefined;
+          if (!resolved) return { isError: true, content: [{ type: "text", text:
+            `Could not resolve ${symbol}: ${JLinkMcpServer.resultText(location, "no address; load the matching ELF with gdb_load")}` }] };
+          addr = parseInt(resolved, 16);
+        }
+        if (addr === undefined) return { isError: true, content: [{ type: "text", text: "No breakpoint address resolved." }] };
         const r = await probe.setBreakpoint(addr);
         if (!r.success) {
           return { content: [{ type: "text", text: `Failed: ${JLinkMcpServer.resultText(r, "no reason reported")}` }] };
@@ -1029,6 +1069,21 @@ export class JLinkMcpServer {
         }
         const loadFlash = await this.gdb.command("load", 60000);
         return { content: [{ type: "text", text: `Symbols: ${loadSymbols.output}\nFlash: ${loadFlash.output}` }] };
+      }
+    );
+
+    this.server.tool("read_variable",
+      "Read a variable's address, type and bounded value using existing GDB symbols. Accepts names, members and numeric array indexes; halt the target first. Arrays are limited to 16 elements and nesting to 3 levels.",
+      {
+        name: z.string().min(1).max(256).describe("Variable path, e.g. 'motor_speed', 'state.error' or 'buffer[0]'"),
+        maxChars: z.number().int().min(128).max(8192).optional().describe("Maximum value text length (default 2048)"),
+      },
+      async ({ name, maxChars }) => {
+        const g = this.requireDevice(); if (g) return g;
+        await this.ensureGdbSession();
+        const result = await this.gdb.readVariable(name, maxChars);
+        if (!result.success) return { isError: true, content: [{ type: "text", text: JLinkMcpServer.resultText(result, "Could not read variable; load matching ELF symbols and halt first.") }] };
+        return { content: [{ type: "text", text: JSON.stringify(result.variable, null, 2) }] };
       }
     );
 
@@ -1305,7 +1360,7 @@ export class JLinkMcpServer {
       }
     );
 
-    this.server.tool("get_config", "Get current probe and server configuration", {},
+    this.server.tool("get_config", "Get probe, target, ELF/SVD paths and last-known GDB execution state without reading or halting the target.", {},
       async () => {
         // The configured target device belongs here: this is the tool an LLM
         // calls to ask "what am I pointed at?", and without it `set_device`
@@ -1318,6 +1373,12 @@ export class JLinkMcpServer {
           serialNumber: probe.getSerialNumber(),
           supportsRTT: probe.supportsRTT(),
           gdbServer: probe.getGDBServerStatus(),
+          gdb: this.gdb.getStatus(),
+          svdPath: this.svd.filePath ?? null,
+          svdDevice: this.svd.getDevice()?.name ?? null,
+          svdError: this.svd.configured ? this.svd.unavailableReason() : null,
+          rttConnected: this.rttClient.isConnected(),
+          rttControlBlockAddress: probe.getRttControlBlockAddress() ?? null,
         }, null, 2) }] };
       }
     );
@@ -1642,6 +1703,10 @@ Then call **start_debug_session** to begin.
 - **diagnose_crash** - Auto-decode fault registers
 - **gdb_connect** / **gdb_command** - Full GDB debugging (source-level with .elf symbols)
 - **gdb_load** - Load .elf for symbols (set flash=true to also program)
+- **get_config** - Check ELF/SVD paths and last-known target state without halting
+- **describe_register** - Look up register addresses and field definitions from SVD without hardware
+- **read_variable** - Read a variable's address, type and bounded value; halt first
+- **set_breakpoint** - Supply either address or symbol (e.g. main); symbols require a halted GDB session
 - **rtt_read** / **rtt_search** - Device logs (${this.probe.supportsRTT() ? "supported" : "not supported by " + probeName})
 - **read_memory** / **read_registers** - Inspect device state
 - halt/resume/reset/step - CPU control
@@ -1678,7 +1743,7 @@ Start by checking list_devices, then set_device, then start_debug_session.` }}],
     this.server.prompt("peripheral-inspect", "Inspect peripheral registers",
       { peripheral: z.string().optional().describe("Peripheral name"), baseAddress: z.string().optional().describe("Base address hex") },
       async ({ peripheral, baseAddress }) => ({
-        messages: [{ role: "user", content: { type: "text", text: `Inspect ${peripheral || "peripheral"} registers.${baseAddress ? ` Base: ${baseAddress}.` : ""} Use read_memory to read the block and decode bit fields.` } }],
+        messages: [{ role: "user", content: { type: "text", text: `Inspect ${peripheral || "peripheral"} registers.${baseAddress ? ` Base: ${baseAddress}.` : ""} Use list_peripherals and describe_register to look up register addresses and fields, then read_peripheral or decode_register to inspect values.` } }],
       })
     );
   }

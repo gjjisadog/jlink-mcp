@@ -29,6 +29,8 @@ export class SvdRegistry {
     return !!this.path;
   }
 
+  get filePath(): string | undefined { return this.path; }
+
   /** Human-readable reason the registry cannot answer, or null if it can. */
   unavailableReason(): string | null {
     if (!this.path) {
