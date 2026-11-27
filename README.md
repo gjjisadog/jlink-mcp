@@ -141,6 +141,18 @@ The server uses stdio. Select your chip with `set_device` after connecting.
 Source-level debugging also needs `arm-none-eabi-gdb` on PATH, or its absolute
 path supplied through `GDB_PATH` in your MCP configuration.
 
+### Windows x64 offline installer
+
+Download `jlink-mcp-0.8.0-windows-x64.zip` from the
+[Windows release](https://github.com/gjjisadog/jlink-mcp/releases/tag/v0.8.0-windows.1),
+extract it, and run `install.cmd`. The ZIP includes the Node.js runtime and
+bundled server, so installation needs no network access, npm, or administrator
+rights. It registers with Codex when the Codex CLI is available and also
+generates a `codex-mcp.toml` configuration for manual setup.
+
+J-Link software and optional GDB must already be installed on the target PC.
+See [Windows installation details](packaging/windows/README-Windows.md).
+
 ### Upstream installation options
 
 **Claude Code** — from the plugin marketplace. This brings the

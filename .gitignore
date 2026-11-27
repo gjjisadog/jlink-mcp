@@ -6,3 +6,4 @@ out-test/
 
 .direnv
 result
+release/

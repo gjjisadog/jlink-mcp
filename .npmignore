@@ -36,3 +36,7 @@ logo.png
 flake.nix
 flake.lock
 .envrc
+packaging/
+scripts/package-windows.ps1
+scripts/check-windows-install.mjs
+release/

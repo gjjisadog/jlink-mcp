@@ -1,0 +1,49 @@
+name: Windows offline package
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  package-and-test:
+    runs-on: windows-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+      - run: npm ci --ignore-scripts
+      - run: npm run build
+      - name: Package offline runtime
+        shell: pwsh
+        run: ./scripts/package-windows.ps1 -OutputDirectory "$env:RUNNER_TEMP/release"
+      - name: Verify Windows PowerShell installer and MCP
+        shell: pwsh
+        run: |
+          $archive = Get-ChildItem "$env:RUNNER_TEMP/release/*.zip" | Select-Object -First 1
+          Expand-Archive -LiteralPath $archive.FullName -DestinationPath "$env:RUNNER_TEMP/unpacked"
+          $package = Get-ChildItem "$env:RUNNER_TEMP/unpacked" -Directory | Select-Object -First 1
+          $installed = "$env:RUNNER_TEMP/Installed MCP 中文"
+          & powershell.exe -NoProfile -ExecutionPolicy Bypass -File "$($package.FullName)/install.ps1" -InstallDirectory $installed -SkipCodexRegistration
+          if ($LASTEXITCODE -ne 0) { throw 'Offline installation failed.' }
+          & node ./scripts/check-windows-install.mjs $installed
+          if ($LASTEXITCODE -ne 0) { throw 'Installed MCP check failed.' }
+          $fakeCli = "$env:RUNNER_TEMP/fake-codex"
+          New-Item -ItemType Directory -Path $fakeCli | Out-Null
+          '@echo off' + "`r`n" + 'node "%~dp0record.cjs" %*' | Set-Content "$fakeCli/codex.cmd" -Encoding ascii
+          'require("node:fs").writeFileSync(process.env.JLINK_INSTALL_ARGS, JSON.stringify(process.argv.slice(2)));' | Set-Content "$fakeCli/record.cjs" -Encoding ascii
+          $env:JLINK_INSTALL_ARGS = "$env:RUNNER_TEMP/codex-args.json"
+          $env:PATH = "$fakeCli;$env:PATH"
+          & powershell.exe -NoProfile -ExecutionPolicy Bypass -File "$($package.FullName)/install.ps1" -InstallDirectory $installed
+          if ($LASTEXITCODE -ne 0) { throw 'Codex registration failed.' }
+          $actual = Get-Content $env:JLINK_INSTALL_ARGS -Raw | ConvertFrom-Json
+          $expected = @('mcp', 'add', 'jlink-mcp', '--', (Join-Path $installed 'runtime\node.exe'), (Join-Path $installed 'app\standalone.js'))
+          if (($actual -join "`n") -cne ($expected -join "`n")) { throw 'Codex command arguments did not preserve paths.' }
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows-offline-x64
+          path: ${{ runner.temp }}/release/*
+          if-no-files-found: error
