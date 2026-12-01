@@ -75,6 +75,7 @@ export function activate(context: vscode.ExtensionContext) {
         put("JLINK_SPEED", cfg.get<number>("jlink.speed"));
         put("JLINK_SERIAL", cfg.get<string>("jlink.serialNumber"));
         put("JLINK_GDB_PORT", cfg.get<number>("jlink.gdbPort"));
+        put("JLINK_RTOS_PLUGIN", cfg.get<string>("jlink.rtosPlugin"));
         put("JLINK_RTT_PORT", cfg.get<number>("jlink.rttTelnetPort"));
         put("JLINK_SWO_PORT", cfg.get<number>("jlink.swoTelnetPort"));
         // Read as hex with or without an 0x prefix, since that is how a map

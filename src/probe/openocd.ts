@@ -152,9 +152,8 @@ export class OpenOCDBackend extends ProbeBackend {
   async step(): Promise<CommandResult> { return this.exec(["step"]); }
 
   async readMemory(address: number, length: number): Promise<CommandResult> {
-    // OpenOCD: mdw (32-bit words) or mdb (bytes)
-    const wordCount = Math.ceil(length / 4);
-    return this.exec([`mdw 0x${address.toString(16)} ${wordCount}`]);
+    // Cortex-M system registers require word accesses.
+    return this.exec([`mdw 0x${address.toString(16)} ${Math.ceil(length / 4)}`]);
   }
   async writeMemory(address: number, value: number): Promise<CommandResult> {
     return this.exec([`mww 0x${address.toString(16)} 0x${value.toString(16)}`]);

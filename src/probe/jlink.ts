@@ -6,7 +6,6 @@ import { log, logError, logRaw } from "../utils/logger";
 import * as path from "path";
 import * as fs from "fs";
 import * as os from "os";
-import * as crypto from "crypto";
 import { detectedProtection, nativeAccess, permanentProtection, provisionerUnlock, unlockMethod } from "./unlock";
 
 /** One entry from J-Link's internal device list. */
@@ -27,6 +26,7 @@ export interface JLinkConfig {
   speed: number;
   serialNumber?: string;
   gdbPort: number;
+  rtosPlugin?: string;
   rttTelnetPort: number;
   /**
    * Address of the SEGGER RTT control block, when it is known.
@@ -101,7 +101,7 @@ export class JLinkBackend extends ProbeBackend {
 
   private config: JLinkConfig;
   private processManager: ProcessManager;
-  /** ExpDevList output, parsed once — the list is compiled into the DLL. */
+  /** ExpDevList output, including the user's custom device definitions. */
   private deviceCatalog: SupportedDevice[] | null = null;
 
   private gdbOutputBuffer: string[] = [];
@@ -111,11 +111,12 @@ export class JLinkBackend extends ProbeBackend {
     this.processManager = processManager;
     this.config = {
       installDir: config.installDir || findJLinkInstallDir(),
-      device: config.device || "Unspecified",
+      device: config.device?.trim() || "Unspecified",
       interface: config.interface || "SWD",
       speed: config.speed || 4000,
       serialNumber: config.serialNumber,
       gdbPort: config.gdbPort || 2331,
+      rtosPlugin: config.rtosPlugin?.trim(),
       rttTelnetPort: config.rttTelnetPort || 19021,
       rttControlBlockAddress: config.rttControlBlockAddress,
       swoTelnetPort: config.swoTelnetPort || 2332,
@@ -663,6 +664,7 @@ export class JLinkBackend extends ProbeBackend {
     const addr = baseAddress !== undefined ? ` 0x${baseAddress.toString(16)}` : "";
     return this.withPreflight("flash", () => this.execRaw(["r", "halt", `loadfile ${filePath}${addr}`, "r", "go"]));
   }
+
   /** Caller has obtained per-operation consent and serialized target selection. */
   async programWithUnlock(image?: { filePath: string; baseAddress?: number }): Promise<{ success: boolean; text: string }> {
     const device = this.config.device;
@@ -764,6 +766,19 @@ export class JLinkBackend extends ProbeBackend {
   }
 
   async executeRaw(commands: string[]): Promise<CommandResult> {
+    for (const line of commands.join("\n").split(/[\r\n]+/)) {
+      const command = line.trim();
+      let error: string | undefined;
+      if (/^(?:usb|ip)(?:\s+"?\?"?)?$|^(?:selectprobe|selprb)(?:\s|$)/i.test(command)) {
+        error = "Interactive probe selection is disabled. Use list_devices and set_serial_number.";
+      } else {
+        const device = command.match(/^(?:device(?:\s+|$)|exec\s+device\s*=\s*)(.*)$/i)?.[1];
+        if (device !== undefined) {
+          error = await this.checkDevice(device.trim().replace(/^"(.*)"$/, "$1"));
+        }
+      }
+      if (error) return { success: false, rawOutput: "", output: "", error };
+    }
     return this.withPreflight("executeRaw", () => this.execRaw(commands));
   }
 
@@ -788,9 +803,10 @@ export class JLinkBackend extends ProbeBackend {
       // remote socket was dead, producing "monitor command not supported"
       // and "program has no registers now" errors. We manage server
       // lifetime explicitly via `stopGDBServer()` / `dispose()`.
-      "-vd", "-noir", "-LocalhostOnly", "1", "-NoGui", "1",
+      "-vd", "-noir", "-LocalhostOnly", "1", "-nogui", "-strict",
     ];
     if (this.config.serialNumber) args.push("-select", `USB=${this.config.serialNumber}`);
+    if (this.config.rtosPlugin) args.push("-rtos", this.config.rtosPlugin);
 
     // Retry a probe that is busy. The usual cause is the previous session's
     // server: killed a moment ago, but the USB device is not free the instant
@@ -799,20 +815,23 @@ export class JLinkBackend extends ProbeBackend {
     let lastDetail = "";
     for (let attempt = 1; attempt <= 3; attempt++) {
       try {
-        const managed = this.processManager.spawn(GDB_SERVER_PROCESS, this.gdbServerExe, args);
-        managed.process.stdout?.on("data", (d: Buffer) => {
-          for (const line of d.toString().split("\n").filter(Boolean)) {
-            log(`[GDB Server] ${line}`);
-            this.gdbOutputBuffer.push(line);
+        this.gdbOutputBuffer = [];
+        const managed = this.processManager.spawn(GDB_SERVER_PROCESS, this.gdbServerExe, args, { windowsHide: true });
+        for (const [stream, isError] of [[managed.process.stdout, false], [managed.process.stderr, true]] as const) {
+          let partial = "";
+          const record = (line: string) => {
+            if (!line) return;
+            (isError ? logError : log)(`[GDB Server] ${line}`);
+            this.gdbOutputBuffer.push(isError ? `[ERR] ${line}` : line);
             if (this.gdbOutputBuffer.length > 1000) this.gdbOutputBuffer.shift();
-          }
-        });
-        managed.process.stderr?.on("data", (d: Buffer) => {
-          for (const line of d.toString().split("\n").filter(Boolean)) {
-            logError(`[GDB Server] ${line}`);
-            this.gdbOutputBuffer.push(`[ERR] ${line}`);
-          }
-        });
+          };
+          stream?.on("data", (d: Buffer) => {
+            const lines = (partial + d.toString()).split(/\r?\n/);
+            partial = lines.pop() ?? "";
+            for (const line of lines) record(line);
+          });
+          stream?.on("end", () => record(partial));
+        }
 
         // Spawning is not starting. The server takes a moment to claim the
         // probe, and if another process still holds it, it prints "Connecting
@@ -827,7 +846,7 @@ export class JLinkBackend extends ProbeBackend {
 
         lastDetail = ready.detail;
         this.processManager.kill(GDB_SERVER_PROCESS);
-        this.gdbOutputBuffer = [];
+        if (ready.terminal) return { success: false, message: `GDB Server failed to start. ${lastDetail}` };
         if (attempt < 3) {
           log(`[J-Link] GDB Server did not come up (${ready.detail}); retrying (${attempt + 1}/3)`);
           await new Promise((r) => setTimeout(r, 1500));
@@ -879,36 +898,52 @@ export class JLinkBackend extends ProbeBackend {
   private awaitGdbServerReady(
     managed: { process: { once(e: string, cb: (...a: any[]) => void): void } },
     timeoutMs = 15000
-  ): Promise<{ ok: boolean; detail: string }> {
+  ): Promise<{ ok: boolean; detail: string; terminal?: boolean }> {
     return new Promise((resolve) => {
       let done = false;
-      const finish = (ok: boolean, detail: string) => {
+      const finish = (ok: boolean, detail: string, terminal = false) => {
         if (done) return;
         done = true;
         clearInterval(poll);
         clearTimeout(timer);
-        resolve({ ok, detail });
+        resolve({ ok, detail, terminal });
       };
+      const deviceError = () => this.gdbOutputBuffer.find(
+        (line) => /failed to get index for device name/i.test(line)
+      );
+      const rejectDevice = (reason?: string) => finish(false,
+        `${reason ?? `GDB Server does not recognize ${JSON.stringify(this.config.device)}.`} ` +
+        "Use search_devices and check JLINK_INSTALL_DIR.", true);
 
       // The output already streams into gdbOutputBuffer, so watch that rather
       // than adding a second listener that could race with the first.
       const poll = setInterval(() => {
+        const unknownDevice = deviceError();
+        if (unknownDevice) return rejectDevice(unknownDevice);
         const text = this.gdbOutputBuffer.join("\n");
         if (/waiting for gdb connection/i.test(text)) return finish(true, "ready");
         const failure = text.match(/(connecting to j-link failed[^\n]*|could not connect to j-link[^\n]*)/i);
         if (failure) return finish(false, failure[1].trim());
       }, 50);
 
-      managed.process.once("exit", (code: number | null) => {
+      managed.process.once("close", (code: number | null) => {
+        const unknownDevice = deviceError();
+        // SEGGER's -6 is reported as 250 on POSIX or unsigned -6 on Windows.
+        if (unknownDevice || code === 250 || code === -6 || code === 0xfffffffa) {
+          return rejectDevice(unknownDevice);
+        }
         const text = this.gdbOutputBuffer.join("\n");
         const reason = text.match(/(connecting to j-link failed[^\n]*)/i)?.[1];
         finish(false, reason
           ? `${reason.trim()} (exit code ${code}). Another process is probably holding the probe.`
           : `server exited with code ${code} before accepting connections`);
       });
+      managed.process.once("error", (err: Error) => {
+        finish(false, `Could not run ${this.gdbServerExe}. Check JLINK_INSTALL_DIR. ${err.message}`, true);
+      });
 
       const timer = setTimeout(
-        () => finish(false, `no readiness banner within ${timeoutMs} ms`),
+        () => finish(false, `No readiness banner within ${timeoutMs / 1000}s from ${this.gdbServerExe}.`, true),
         timeoutMs
       );
     });
@@ -942,7 +977,7 @@ export class JLinkBackend extends ProbeBackend {
   // ── Device configuration ─────────────────────────────────────────
 
   isDeviceConfigured(): boolean {
-    return !!this.config.device && this.config.device !== "Unspecified";
+    return !!this.config.device && !/^unspecified$/i.test(this.config.device);
   }
 
   getDeviceName(): string { return this.config.device; }
@@ -1006,7 +1041,7 @@ export class JLinkBackend extends ProbeBackend {
     // Run ShowEmuList without specifying a device to see connected probes
     const args = ["-NoGui", "1"];
     return new Promise<CommandResult>((resolve) => {
-      const proc = spawn(this.jlinkExe, args, { stdio: ["pipe", "pipe", "pipe"] });
+      const proc = spawn(this.jlinkExe, args, { stdio: ["pipe", "pipe", "pipe"], windowsHide: true });
       let stdout = "", stderr = "";
       const timer = setTimeout(() => {
         proc.kill("SIGTERM");
@@ -1014,13 +1049,13 @@ export class JLinkBackend extends ProbeBackend {
       }, 10000);
       proc.stdout?.on("data", (d: Buffer) => { stdout += d.toString(); });
       proc.stderr?.on("data", (d: Buffer) => { stderr += d.toString(); });
-      proc.stdin?.write("ShowEmuList\nexit\n");
-      proc.stdin?.end();
+      proc.stdin?.on("error", () => { /* the process reports startup failure */ });
+      proc.stdin?.end("ShowEmuList\nexit\n");
       proc.on("error", (err) => {
         clearTimeout(timer);
         resolve({ success: false, rawOutput: stdout, output: stdout, error: `Failed to run JLinkExe: ${err.message}` });
       });
-      proc.on("exit", (code) => {
+      proc.on("close", (code) => {
         clearTimeout(timer);
         resolve({ success: code === 0, rawOutput: stdout, output: stripBoilerplate(stdout), error: stderr || undefined });
       });
@@ -1073,92 +1108,28 @@ export class JLinkBackend extends ProbeBackend {
         };
   }
 
-  /**
-   * Every device name this J-Link installation accepts.
-   *
-   * `set_device` takes an exact string and the tool description offers two
-   * examples, which leaves a caller guessing at part numbers for any chip that
-   * is not one of them — and a wrong guess fails in a way that looks like
-   * broken hardware. J-Link knows the answer: ExpDevList dumps the DLL's
-   * internal list, 9800-odd parts across 75 manufacturers.
-   *
-   * The list is compiled into the DLL, so it is fixed for an installation and
-   * fetched once. It also does not need the probe — measured with none
-   * attached, the connect failed and the file was still written — but the
-   * spawn is serialised anyway, because a J-Link serves one client at a time
-   * and evicting a live GDB server to read a static list would be a poor
-   * trade.
-   */
   async listSupportedDevices(): Promise<SupportedDevice[]> {
     if (this.deviceCatalog) return this.deviceCatalog;
 
-    // Measured at 23 seconds on a laptop: JLinkExe connects to the probe
-    // before it will export anything, and then writes 14,000-odd devices.
-    // That is long enough that a caller may reasonably decide the tool is
-    // broken and go back to guessing part numbers — which is the exact
-    // behaviour this tool exists to replace.
-    //
-    // The list is compiled into the DLL, so it is fixed for an installation.
-    // Cache it on disk, keyed by the JLinkExe binary's path, size and mtime,
-    // so a J-Link upgrade invalidates it and nothing else does.
-    const cached = this.readCachedCatalog();
-    if (cached) {
-      this.deviceCatalog = cached;
-      return cached;
-    }
+    return this.acquireLock(async () => {
+      if (this.deviceCatalog) return this.deviceCatalog;
 
-    // mktemp, never a fixed path: parallel runs on a shared machine otherwise
-    // overwrite each other's output and read back somebody else's list.
-    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "jlink-devlist-"));
-    const file = path.join(dir, "devices.txt");
-    try {
-      await this.acquireLock(() => this.execRaw([`ExpDevList "${file}"`], undefined, { autoconnect: false }));
-      if (!fs.existsSync(file)) return [];
-      this.deviceCatalog = JLinkBackend.parseDeviceList(fs.readFileSync(file, "utf8"));
-      this.writeCachedCatalog(this.deviceCatalog);
-      return this.deviceCatalog;
-    } finally {
-      try { fs.rmSync(dir, { recursive: true, force: true }); } catch { /* best effort */ }
-    }
-  }
-
-  /** Identity of the J-Link install, so an upgrade invalidates the cache. */
-  private catalogCachePath(): string | null {
-    try {
-      const exe = this.jlinkExe;
-      const resolved = path.isAbsolute(exe) ? exe : "";
-      const st = resolved ? fs.statSync(resolved) : null;
-      const key = `${resolved}:${st?.size ?? 0}:${st?.mtimeMs ?? 0}`;
-      const hash = crypto.createHash("sha256").update(key).digest("hex").slice(0, 16);
-      return path.join(os.tmpdir(), `jlink-mcp-devices-v2-${hash}.json`);
-    } catch {
-      return null;
-    }
-  }
-
-  private readCachedCatalog(): SupportedDevice[] | null {
-    const p = this.catalogCachePath();
-    if (!p) return null;
-    try {
-      const parsed = JSON.parse(fs.readFileSync(p, "utf8"));
-      // A truncated or empty cache is worse than none — it would answer
-      // "no such device" for parts the probe supports.
-      return Array.isArray(parsed) && parsed.length > 0 ? parsed : null;
-    } catch {
-      return null;
-    }
-  }
-
-  private writeCachedCatalog(devices: SupportedDevice[]): void {
-    const p = this.catalogCachePath();
-    if (!p || devices.length === 0) return;
-    try {
-      // Write then rename, so a crash mid-write cannot leave a half file that
-      // reads back as a short device list.
-      const tmp = `${p}.${process.pid}`;
-      fs.writeFileSync(tmp, JSON.stringify(devices));
-      fs.renameSync(tmp, p);
-    } catch { /* a cache that cannot be written is not an error */ }
+      const dir = fs.mkdtempSync(path.join(os.tmpdir(), "jlink-devlist-"));
+      const file = path.join(dir, "devices.txt");
+      try {
+        const result = await this.execRaw([`ExpDevList "${file}"`], undefined, { autoconnect: false });
+        // Commander can export the list even when it cannot open a probe.
+        if (result.errorCode === ProbeErrorCode.TIMEOUT || !fs.existsSync(file)) return [];
+        const devices = JLinkBackend.parseDeviceList(fs.readFileSync(file, "utf8"));
+        if (devices.length > 0) this.deviceCatalog = devices;
+        return devices;
+      } catch (err) {
+        logError("Could not read the J-Link device list", err);
+        return [];
+      } finally {
+        try { fs.rmSync(dir, { recursive: true, force: true }); } catch { /* best effort */ }
+      }
+    });
   }
 
   /**

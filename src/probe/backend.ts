@@ -455,7 +455,8 @@ export abstract class ProbeBackend {
       // Only considered when the `=` form didn't match, so J-Link output
       // can never fall through into this branch.
       if (!matchedSimple) {
-        const gdbMatch = trimmed.match(/^([a-zA-Z][a-zA-Z0-9_]*)\s+0x([0-9a-fA-F]+)(?:\s|$)/);
+        // OpenOCD's `reg` uses e.g. "(14) lr (/32): 0xfffffff9".
+        const gdbMatch = trimmed.match(/^(?:\(\d+\)\s+)?([a-zA-Z][a-zA-Z0-9_]*)\s+(?:\(\/\d+\):\s+)?0x([0-9a-fA-F]+)(?:\s|$)/);
         if (gdbMatch) {
           regs[gdbMatch[1].toUpperCase()] = `0x${gdbMatch[2].toUpperCase().padStart(8, "0")}`;
         }
@@ -538,6 +539,7 @@ export abstract class ProbeBackend {
     const jlinkRe = new RegExp(String.raw`^(?:J-Link>)?([0-9A-Fa-f]{8})\s*=\s*${HEX_RUN}(?:\s{2,}(.*))?$`);
     // OpenOCD / GDB format: "0xe000ed28: 00 00 00 00 ..."
     const ocdRe = new RegExp(String.raw`^(0x[0-9a-fA-F]+)\s*:\s*${HEX_RUN}(?:\s{2,}(.*))?$`);
+    const ocdWordRe = /^(0x[\da-f]+):\s+([\da-f]{8}(?:\s+[\da-f]{8})*)\s*$/i;
 
     for (const line of raw.split(/\r?\n/)) {
       const jlinkMatch = line.match(jlinkRe);
@@ -548,6 +550,12 @@ export abstract class ProbeBackend {
       const ocdMatch = line.match(ocdRe);
       if (ocdMatch) {
         results.push({ address: ocdMatch[1], hex: ocdMatch[2].trim(), ascii: (ocdMatch[3] || "").trim() });
+        continue;
+      }
+      const words = line.match(ocdWordRe);
+      if (words) {
+        const hex = words[2].split(/\s+/).map(word => word.match(/../g)!.reverse().join(" ")).join(" ");
+        results.push({ address: words[1], hex, ascii: "" });
       }
     }
     return results;

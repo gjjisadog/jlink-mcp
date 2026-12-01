@@ -133,7 +133,7 @@ under its original MIT license. Downloadable packages are available in
 Install the bundled server without cloning or building the source:
 
 ```bash
-npm install --global https://github.com/gjjisadog/jlink-mcp/releases/download/v0.9.0/jlink-mcp-0.9.0.tgz
+npm install --global https://github.com/gjjisadog/jlink-mcp/releases/download/v0.10.0/jlink-mcp-0.10.0.tgz
 codex mcp add jlink-mcp -- jlink-mcp
 ```
 
@@ -143,14 +143,16 @@ path supplied through `GDB_PATH` in your MCP configuration.
 
 ### Windows x64 offline installer
 
-Download `jlink-mcp-0.9.0-windows-x64.zip` from the
-[Windows release](https://github.com/gjjisadog/jlink-mcp/releases/tag/v0.9.0),
+Download `jlink-mcp-0.10.0-windows-x64.zip` from the
+[Windows release](https://github.com/gjjisadog/jlink-mcp/releases/tag/v0.10.0),
 extract it, and run `install.cmd`. The ZIP includes the Node.js runtime and
 bundled server, so installation needs no network access, npm, or administrator
 rights. It registers with Codex when the Codex CLI is available and also
 generates a `codex-mcp.toml` configuration for manual setup.
 
-J-Link software and optional GDB must already be installed on the target PC.
+Install the J-Link software first. The installer records its location for MCP
+launches and asks for `-JLinkInstallDir` when it finds multiple versions.
+Source-level debugging also requires GDB.
 See [Windows installation details](packaging/windows/README-Windows.md).
 
 ### Upstream installation options
@@ -217,7 +219,19 @@ note  SVD — not loaded, so peripheral reads stay raw hex. Set SVD_PATH to a CM
 You do not need your device's exact part number up front. `search_devices`
 searches all 9800 that J-Link supports, by part number, manufacturer, or core.
 
-## Tools (52)
+### Watch registers and variables in a browser
+
+Ask your MCP client to **open the watch dashboard** (`open_watch_dashboard`). Open the returned local URL in the Codex browser sidebar, another sidebar browser, or a regular browser on the machine running the MCP server.
+
+For live variable sampling on a Cortex-M target with SEGGER J-Link GDB Server:
+
+1. Connect the primary debugger with `gdb_connect` and load the firmware's matching debug ELF, either at connect time or with `gdb_load`.
+2. Call `open_watch_dashboard` while the target is already halted. This prepares a read-only auxiliary GDB connection to the same server. If you open it mid-run, the page waits for the next halt to attach.
+3. Add a global variable, a member such as `state.error`, or an array element such as `buffer[0]`. Resume the target from the primary debugger. The visible page requests its next sample 500 ms after the previous one finishes.
+
+The **外设寄存器** selector accepts SVD paths such as `UARTE0.ENABLE` after `set_svd_path`. Registers marked write-only or with known read side effects are excluded. The CPU register table shows the most recent **halted** sample and its timestamp. Pausing page refresh only pauses sampling. A session supports up to 16 watch items per page. Sampling requires a server that accepts the auxiliary client and a target that supports background memory access. [SEGGER memory access modes](https://kb.segger.com/Memory_accesses)
+
+## Tools (55)
 
 ### Workflow Tools (start here)
 
@@ -225,7 +239,7 @@ searches all 9800 that J-Link supports, by part number, manufacturer, or core.
 |------|-------------|
 | `start_debug_session` | **One-call setup.** Starts GDB server + connects RTT + returns boot log. |
 | `snapshot` | Captures full device state: registers, fault status, stack dump, RTT output. |
-| `diagnose_crash` | Auto-reads and decodes ARM Cortex-M fault registers (CFSR, HFSR, MMFAR, BFAR) with exception stack frame. |
+| `diagnose_crash` | Decodes Cortex-M fault registers, uses EXC_RETURN to select the exception stack, and resolves its stacked PC with the loaded debug ELF. |
 
 ### Device Setup
 
@@ -294,7 +308,17 @@ Normal Commander and GDB sessions use the host's SEGGER settings. A previously s
 | Tool | Description |
 |------|-------------|
 | `set_breakpoint` | Set breakpoint by `address` or function `symbol` (exactly one); symbols require a halted GDB session |
+| `set_watchpoint` | Create a hardware write watchpoint by variable `name` or hex `address`; address watches accept a `size` of 1, 2 or 4 bytes |
 | `clear_breakpoints` | Clear all breakpoints |
+
+Connect GDB, halt, and load the matching ELF for variable names. For example,
+call `set_watchpoint` with `{"name":"state.error"}`, then use `gdb_command` with
+`{"command":"continue"}`. GDB checks hardware comparator availability when
+continuing. If execution is still running, use `gdb_wait`. The stop report
+includes the location, values reported by GDB, and up to eight stack frames
+when available. GDB may continue past a write that leaves the value unchanged.
+Remove a watchpoint by its number with `gdb_command` and
+`{"command":"delete 3"}` (replace `3` with the reported number).
 
 ### GDB Server
 
@@ -316,7 +340,20 @@ inspection, and stepping by source line rather than by instruction.
 | `gdb_backtrace` | Call stack, optionally with locals in each frame |
 | `gdb_command` | Run any GDB command — `print sensor_state`, `info threads`, `break main` |
 | `gdb_wait` | Wait for the target to stop (after a continue or a breakpoint) |
+| `freertos_snapshot` | List tasks and top frames from an RTOS-aware GDB server while halted. `*` marks GDB's selected thread. |
 | `gdb_disconnect` | Detach the client, clearing breakpoints and debug hardware |
+
+For FreeRTOS, point `JLINK_RTOS_PLUGIN` (VS Code: `jlinkMcp.jlink.rtosPlugin`)
+at the installed `GDBServer/RTOSPlugin_FreeRTOS` library (platform extension
+`.dll`, `.so`, or `.dylib`), then restart J-Link GDB Server. With OpenOCD, enable
+`-rtos FreeRTOS` in the [target configuration](https://openocd.org/doc/html/GDB-and-OpenOCD.html#RTOS-Support).
+Load the matching ELF, let the scheduler start, then halt and call
+`freertos_snapshot`.
+
+For crash source locations, load the matching debug ELF before calling
+`diagnose_crash`. The tool recognizes the classic Cortex-M EXC_RETURN
+encodings. If the handler altered MSP and GDB cannot unwind it, stop at the
+handler entry to inspect the original frame.
 
 ### RTT (Real-Time Transfer)
 
@@ -462,7 +499,7 @@ src/
 │   ├── blackmagic.ts   # Black Magic Probe implementation
 │   └── factory.ts      # Probe creation from config
 ├── mcp/
-│   ├── server.ts       # MCP server (52 tools, 4 resources, 4 prompts)
+│   ├── server.ts       # MCP server (55 tools, 4 resources, 4 prompts)
 │   └── standalone.ts   # Standalone entry (stdio transport)
 ├── rtt/
 │   └── rtt-client.ts   # RTT client with ANSI stripping + Zephyr log parsing
@@ -597,6 +634,7 @@ npm run test:hil  # hardware tier; needs HIL=1 and a probe
 | `JLINK_GDB_PORT` | `2331` | GDB server port |
 | `JLINK_RTT_PORT` | `19021` | RTT telnet port |
 | `JLINK_RTT_ADDR` | Auto | Address of the RTT control block (your `_SEGGER_RTT` symbol). J-Link finds this by scanning RAM but never reports it back — supplying it is what lets RTT survive a target reset |
+| `JLINK_RTOS_PLUGIN` | Unset | Path to a SEGGER RTOS plugin for task inspection |
 
 ### OpenOCD
 

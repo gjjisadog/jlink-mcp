@@ -158,9 +158,8 @@ the value can also contain GDB's own ellipses. An address-less variable reports
 
 ### A crash
 ```
-diagnose_crash                    # halts, decodes CFSR/HFSR/DFSR, unwinds the frame
-gdb_backtrace                     # needs the ELF, or this is addresses only
-gdb_command { command: "info line *0x<faulting PC>" }
+gdb_load { elfFile: "build/firmware.elf" }
+diagnose_crash                    # halts, decodes faults and resolves the stacked PC with the ELF
 rtt_search { level: "err" }       # what the device said before it died
 ```
 `diagnose_crash` reporting no faults is only meaningful if the read succeeded.
@@ -173,6 +172,20 @@ snapshot                          # registers + faults + stack + RTT in one call
 Take it twice, a second apart, and compare the PC. Then rule out, in order:
 armed breakpoints (`clear_breakpoints`), a fault handler loop (PC inside your
 `HardFault_Handler`), and a genuine wait (PC in a delay or a semaphore).
+For FreeRTOS, call `freertos_snapshot` while halted to see each task's top
+frame. The GDB server must have FreeRTOS support enabled.
+
+### An unexpected variable write
+
+```
+set_watchpoint { name: "state.error" }
+gdb_command { command: "continue" }
+```
+
+Load the matching ELF and halt before setting the watchpoint. If the target
+keeps running, call `gdb_wait` for the stop location and available stack frames.
+Remove the watchpoint with `gdb_command { command: "delete N" }`, where `N`
+is the reported watchpoint number.
 
 ### A peripheral behaving oddly
 ```

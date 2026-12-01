@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.10.0
+
+- Resolve the Cortex-M exception frame using EXC_RETURN and map its stacked PC to source with the loaded debug ELF.
+- Add hardware write watchpoints by variable or address, with a short backtrace on stop.
+- Add FreeRTOS task snapshots through RTOS-aware GDB servers and an optional SEGGER plugin path.
+- Add a browser dashboard for sampling variables and SVD registers during J-Link debug sessions.
+- Validate J-Link device selection and surface GDB server startup errors.
+- Improve Windows offline installation and retain the selected SEGGER installation across MCP launches.
+- Add opt-in J-Link target recovery and improve flashing and register reads.
+
 ## 0.9.0
 
 - Add `describe_register` for offline SVD addresses, widths, access, reset values and field enums.

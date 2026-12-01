@@ -27,20 +27,36 @@ jobs:
           Expand-Archive -LiteralPath $archive.FullName -DestinationPath "$env:RUNNER_TEMP/unpacked"
           $package = Get-ChildItem "$env:RUNNER_TEMP/unpacked" -Directory | Select-Object -First 1
           $installed = "$env:RUNNER_TEMP/Installed MCP 中文"
+          $env:JLINK_INSTALL_DIR = $null
+          $env:ProgramFiles = "$env:RUNNER_TEMP/Fake Program Files"
+          $env:ProgramW6432 = $env:ProgramFiles
+          ${env:ProgramFiles(x86)} = $env:ProgramFiles
+          $segger = Join-Path $env:ProgramFiles 'SEGGER'
+          $jlink = Join-Path $segger 'JLink_V960 中文'
+          $wrong = Join-Path $segger 'Missing'
+          $blocked = "$env:RUNNER_TEMP/Blocked MCP"
+          & powershell.exe -NoProfile -ExecutionPolicy Bypass -File "$($package.FullName)/install.ps1" -InstallDirectory $blocked -JLinkInstallDir $wrong -SkipCodexRegistration
+          if ($LASTEXITCODE -eq 0 -or (Test-Path $blocked)) { throw 'Installer accepted a missing J-Link directory.' }
+          New-Item -ItemType Directory -Path $jlink -Force | Out-Null
+          Copy-Item "$env:WINDIR/System32/where.exe" (Join-Path $jlink 'JLink.exe')
+          Copy-Item "$env:WINDIR/System32/where.exe" (Join-Path $jlink 'JLinkGDBServerCL.exe')
           & powershell.exe -NoProfile -ExecutionPolicy Bypass -File "$($package.FullName)/install.ps1" -InstallDirectory $installed -SkipCodexRegistration
           if ($LASTEXITCODE -ne 0) { throw 'Offline installation failed.' }
-          & node ./scripts/check-windows-install.mjs $installed
+          & node ./scripts/check-windows-install.mjs $installed $jlink
           if ($LASTEXITCODE -ne 0) { throw 'Installed MCP check failed.' }
+          Copy-Item -LiteralPath $jlink -Destination (Join-Path $segger 'JLink_V824') -Recurse
+          & powershell.exe -NoProfile -ExecutionPolicy Bypass -File "$($package.FullName)/install.ps1" -InstallDirectory $blocked -SkipCodexRegistration
+          if ($LASTEXITCODE -eq 0 -or (Test-Path $blocked)) { throw 'Installer silently selected between J-Link versions.' }
           $fakeCli = "$env:RUNNER_TEMP/fake-codex"
           New-Item -ItemType Directory -Path $fakeCli | Out-Null
           '@echo off' + "`r`n" + 'node "%~dp0record.cjs" %*' | Set-Content "$fakeCli/codex.cmd" -Encoding ascii
           'require("node:fs").writeFileSync(process.env.JLINK_INSTALL_ARGS, JSON.stringify(process.argv.slice(2)));' | Set-Content "$fakeCli/record.cjs" -Encoding ascii
           $env:JLINK_INSTALL_ARGS = "$env:RUNNER_TEMP/codex-args.json"
           $env:PATH = "$fakeCli;$env:PATH"
-          & powershell.exe -NoProfile -ExecutionPolicy Bypass -File "$($package.FullName)/install.ps1" -InstallDirectory $installed
+          & powershell.exe -NoProfile -ExecutionPolicy Bypass -File "$($package.FullName)/install.ps1" -InstallDirectory $installed -JLinkInstallDir $jlink
           if ($LASTEXITCODE -ne 0) { throw 'Codex registration failed.' }
           $actual = Get-Content $env:JLINK_INSTALL_ARGS -Raw | ConvertFrom-Json
-          $expected = @('mcp', 'add', 'jlink-mcp', '--', (Join-Path $installed 'runtime\node.exe'), (Join-Path $installed 'app\standalone.js'))
+          $expected = @('mcp', 'add', 'jlink-mcp', '--', (Join-Path $installed 'runtime\node.exe'), (Join-Path $installed 'start.cjs'))
           if (($actual -join "`n") -cne ($expected -join "`n")) { throw 'Codex command arguments did not preserve paths.' }
       - uses: actions/upload-artifact@v4
         with:

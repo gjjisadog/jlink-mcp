@@ -14,10 +14,174 @@ const ok = (output = ""): GDBResponse => ({ success: true, output });
 function subject(svdPath?: string, device?: string) {
   const server = new JLinkMcpServer({ type: "jlink", jlink: { device } }, undefined, undefined, undefined, svdPath);
   const internal = server as any;
+  internal.probe.checkInstallation = () => ({ ok: true, detail: "fake J-Link installation" });
+  internal.probe.listSupportedDevices = async () => [{ name: "nRF52840_xxAA" }, { name: "GD32H779ZWT7" }];
   const call = (name: string, args = {}) => internal.server._registeredTools[name].handler(args, {});
   return { internal, call };
 }
 const body = (result: any) => JSON.parse(result.content[0].text);
+
+describe("Cortex-M crash reports", () => {
+  function crash(regs: string, cfsr = 0x10000, stackedXpsr = 0x01000000) {
+    const { internal, call } = subject(undefined, "NRF52840_XXAA");
+    internal.probe.halt = async () => ok();
+    internal.probe.readAllRegisters = async () => ({ success: true, rawOutput: regs });
+    internal.probe.readFaultRegisters = async () => ({
+      result: ok(), raw: { cfsr, hfsr: 0x40000000, dfsr: 0, mmfar: 0, bfar: 0 }, decoded: "Fault status",
+    });
+    const reads: number[] = [];
+    internal.probe.readMemory = async (address: number) => {
+      reads.push(address);
+      const frame = Buffer.alloc(32);
+      frame.writeUInt32LE(0x254, 24);
+      frame.writeUInt32LE(stackedXpsr, 28);
+      const rawOutput = `${address.toString(16)} = ${frame.toString("hex").match(/../g)!.join(" ")}`;
+      return { success: true, rawOutput };
+    };
+    return { internal, reads, call };
+  }
+
+  test("uses MSP even when PSP is nonzero and resolves the stacked PC with the ELF", async () => {
+    const { internal, reads, call } = crash("IPSR = 003, LR = FFFFFFF9, MSP = 20000100, PSP = 20000200");
+    internal.gdb.getStatus = () => ({ targetState: "halted", elfFile: "build.elf" });
+    internal.gdb.inspectStopped = async (command: string) => {
+      if (command === "frame apply level 0 info frame") {
+        return ok("saved pc = 0xfffffff9\nPrevious frame's sp is 0x20000110");
+      }
+      assert.equal(command, "info line *0x00000254");
+      return ok('Line 203 of "src/fixture.c" starts at address 0x250 <crash_unaligned+32>.');
+    };
+    const text = (await call("diagnose_crash")).content[0].text;
+    assert.deepEqual(reads, [0x20000110]);
+    assert.match(text, /Faulting instruction at PC=0x00000254/);
+    assert.match(text, /Source: Line 203 of "src\/fixture.c".*crash_unaligned/);
+  });
+
+  test("reads the integer frame at PSP for an extended exception and labels imprecise faults", async () => {
+    const { reads, call } = crash("IPSR = 003, LR = FFFFFFED, MSP = 20000100, PSP = 20000200", 0x400);
+    const text = (await call("diagnose_crash")).content[0].text;
+    assert.deepEqual(reads, [0x20000200]);
+    assert.match(text, /PSP=0x20000200.*extended frame/);
+    assert.match(text, /Stacked PC=0x00000254/);
+    assert.match(text, /load the matching debug ELF/);
+  });
+
+  test("uses the interrupted handler's MSP with OpenOCD register and word dumps", async () => {
+    const { internal, call } = crash("(14) lr (/32): 0xfffffff1\n(17) msp (/32): 0x20000100\n(18) psp (/32): 0x20000200\n(16) xpsr (/32): 0x01000003");
+    internal.probe.readMemory = async (address: number) => {
+      assert.equal(address, 0x20000100);
+      return { success: true, rawOutput:
+        "0x20000100: 00000001 00000000 00000000 00000000 \r\n0x20000110: 00000000 00000000 00000254 0100000f \r\n" };
+    };
+    const text = (await call("diagnose_crash")).content[0].text;
+    assert.match(text, /R0\s+= 0x00000001/);
+    assert.match(text, /Faulting instruction at PC=0x00000254/);
+  });
+
+  test("rejects stale status, unavailable EXC_RETURN, stacking errors and invalid frames", async () => {
+    for (const [regs, cfsr, expected] of [
+      ["IPSR = 000, LR = FFFFFFF9, MSP = 20000100", 0x10000, /no active exception/],
+      ["IPSR = 003, LR = 00001234, MSP = 20000100", 0x10000, /no supported EXC_RETURN/],
+      ["IPSR = 003, LR = FFFFFFF9, MSP = 20000100", 0x1000, /error stacking/],
+    ] as const) {
+      const { reads, call } = crash(regs, cfsr);
+      assert.match((await call("diagnose_crash")).content[0].text, expected);
+      assert.deepEqual(reads, []);
+    }
+    const { call } = crash("IPSR = 003, LR = FFFFFFF1, MSP = 20000100", 0x10000);
+    assert.match((await call("diagnose_crash")).content[0].text, /do not match the expected exception frame/);
+  });
+});
+
+describe("hardware watchpoints and task snapshots", () => {
+  function haltedSession() {
+    const { internal, call } = subject();
+    internal.gdb.isConnected = () => true;
+    return { gdb: internal.gdb, call };
+  }
+
+  test("supports typed addresses and variable paths, and removes a software fallback", async () => {
+    const { gdb, call } = haltedSession();
+    const commands: string[] = [];
+    gdb.commandUnqueued = async (command: string) => {
+      commands.push(command);
+      if (command === "watch -location state.error") return ok("Watchpoint 9: -location state.error");
+      return ok(command.startsWith("watch") ? "Hardware watchpoint 7: -location" : "");
+    };
+    assert.match((await call("set_watchpoint", { address: "0x20000100", size: 2 })).content[0].text, /Hardware watchpoint 7/);
+    assert.equal((await call("set_watchpoint", { name: "state.error" })).isError, true);
+    assert.equal((await call("set_watchpoint", { address: "0x20000101", size: 2 })).isError, true);
+    assert.equal((await call("set_watchpoint", { name: "run()" })).isError, true);
+    assert.deepEqual(commands, ["watch -location *(unsigned short *)0x20000100", "watch -location state.error", "delete 9"]);
+  });
+
+  test("returns the selected task and top frames without consuming the watchpoint stop", async () => {
+    const { gdb, call } = haltedSession();
+    gdb.proc = {};
+    gdb.connected = true;
+    gdb.handleOutput('*stopped,reason="watchpoint-trigger",wpt={number="7",exp="state.error"},value={old="1",new="2"},frame={func="update"}\n');
+    gdb.commandUnqueued = async (command: string, _timeout: number, preserve: boolean) => {
+      assert.equal(preserve, true);
+      if (command === "info threads") return ok('  Id   Target Id     Frame\n* 1    "control"     update ()\n  2    "IDLE"        idle ()');
+      assert.equal(command, "bt 8");
+      return ok("#0 update () at control.c:42\n#1 control_task () at control.c:68");
+    };
+    const snapshot = (await call("freertos_snapshot")).content[0].text;
+    assert.match(snapshot, /\* 1.*control.*update/);
+    assert.match(snapshot, /2.*IDLE.*idle/);
+    const stop = (await call("gdb_wait")).content[0].text;
+    assert.match(stop, /watchpoint #7 on state\.error \(1 -> 2\)/);
+    assert.match(stop, /#1 control_task/);
+    gdb.handleOutput("*running,thread-id=\"all\"\n");
+    assert.equal((await call("freertos_snapshot")).isError, true);
+  });
+});
+
+describe("J-Link target selection", () => {
+  test("rejects an unknown device and keeps the previous selection", async () => {
+    const { call } = subject();
+    assert.equal((await call("set_device", { device: "NRF52840_XXAA" })).isError, undefined);
+    const result = await call("set_device", { device: "GD32H779XW" });
+    assert.equal(result.isError, true);
+    assert.match(result.content[0].text, /GD32H779XW.*JLINK_INSTALL_DIR/);
+    assert.match(result.content[0].text, /Listed candidates: GD32H779ZWT7/);
+    assert.equal(body(await call("get_config")).device, "NRF52840_XXAA");
+  });
+
+  test("blocks raw commands, GDB startup and flashing for an unsupported startup device", async () => {
+    const { internal, call } = subject(undefined, "GD32H779XW");
+    const unexpectedHardware = () => { throw new Error("must not access the target"); };
+    internal.probe.executeRaw = unexpectedHardware;
+    internal.probe.flash = unexpectedHardware;
+    internal.probe.startGDBServer = unexpectedHardware;
+    for (const [name, args] of [
+      ["probe_command", { commands: ["connect"] }],
+      ["gdb_server_start", {}],
+      ["flash", { filePath: "firmware.hex" }],
+    ] as const) {
+      const result = await call(name, args);
+      assert.equal(result.isError, true);
+      assert.match(result.content[0].text, /GD32H779XW.*JLINK_INSTALL_DIR/);
+    }
+  });
+
+  test("blocks raw selector dialogs and unknown raw device names", async () => {
+    const { internal, call } = subject(undefined, "NRF52840_XXAA");
+    internal.probe.withPreflight = () => { throw new Error("must not spawn Commander"); };
+    for (const commands of [
+      ["Connect\nDevice ?"],
+      ["SelPrb USB"],
+      ["USB"],
+      ["IP"],
+      ["Device GD32H779XW"],
+      ["exec device=GD32H779XW"],
+    ]) {
+      const result = await call("probe_command", { commands });
+      assert.equal(result.isError, true, commands.join(", "));
+      assert.match(result.content[0].text, /search_devices|set_serial_number/);
+    }
+  });
+});
 
 describe("describe_register works without hardware", () => {
   test("inherits SVD properties while preserving per-register overrides", () => {
@@ -108,8 +272,7 @@ describe("bounded variable reads through existing GDB", () => {
     assert.equal((await client.readVariable("motor_speed")).error, "Target is running");
   });
   test("MCP exposes the structured value and flags GDB failure", async () => {
-    const { internal, call } = subject();
-    internal.probe.isDeviceConfigured = () => true;
+    const { internal, call } = subject(undefined, "NRF52840_XXAA");
     internal.gdb.command = async (cmd: string) => cmd.startsWith("whatis") ? ok("type = int") :
       cmd.startsWith("print/x") ? ok("$1 = 0x20000000") : ok("$2 = 42");
     assert.equal(body(await call("read_variable", { name: "counter" })).value, "42");
@@ -120,9 +283,8 @@ describe("bounded variable reads through existing GDB", () => {
 
 describe("function-name breakpoints", () => {
   function ready() {
-    const s = subject();
+    const s = subject(undefined, "NRF52840_XXAA");
     const placed: number[] = [];
-    s.internal.probe.isDeviceConfigured = () => true;
     s.internal.probe.setBreakpoint = async (address: number) => { placed.push(address); return ok(); };
     s.internal.gdb.isConnected = () => true;
     s.internal.gdb.command = async (cmd: string) => cmd.startsWith("info address")

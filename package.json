@@ -10,7 +10,7 @@
   "bugs": {
     "url": "https://github.com/Klievan/jlink-mcp/issues"
   },
-  "version": "0.9.0",
+  "version": "0.10.0",
   "publisher": "Klievan",
   "icon": "logo.png",
   "license": "MIT",
@@ -170,6 +170,11 @@
           "type": "number",
           "default": 2331,
           "description": "GDB server port"
+        },
+        "jlinkMcp.jlink.rtosPlugin": {
+          "type": "string",
+          "default": "",
+          "description": "Optional path to a SEGGER RTOS plugin, such as RTOSPlugin_FreeRTOS in the J-Link GDBServer directory."
         },
         "jlinkMcp.jlink.rttTelnetPort": {
           "type": "number",

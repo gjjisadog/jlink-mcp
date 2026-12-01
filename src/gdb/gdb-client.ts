@@ -6,12 +6,15 @@ export interface GDBResponse {
   output: string;
   /** If the target stopped, why (breakpoint, signal, exit, etc.) */
   stopReason?: string;
+  stopId?: number;
   error?: string;
 }
 
 export interface VariableResponse extends GDBResponse {
   variable?: { name: string; address: string | null; type: string; value: string; truncated: boolean };
 }
+
+export const VARIABLE_PATH = /^[A-Za-z_]\w*(?:(?:::|\.|->)[A-Za-z_]\w*|\[\d+\])*$/;
 
 /**
  * Persistent GDB client that connects to a running GDB server.
@@ -28,6 +31,7 @@ export class GDBClient {
   private connected = false;
   private connecting: Promise<GDBResponse> | null = null;
   private outputBuffer = "";
+  private partialMiLine = "";
   /**
    * The command currently awaiting its MI result record.
    *
@@ -75,6 +79,9 @@ export class GDBClient {
    */
   private targetRunning = false;
   private symbolFile: string | null = null;
+  private watchReader: GDBClient | null = null;
+  private watchGeneration = 0;
+  private watchFailure?: string;
 
   /**
    * Commands GDB answers from its own symbol table, without touching the
@@ -138,6 +145,7 @@ export class GDBClient {
   /** Set when pauseFor() stopped the target and owes it a resume. */
   private resumeAfterHostCommand = false;
   private stopEvent: string | null = null;
+  private stopId = 0;
   private history: string[] = [];
   private maxHistory = 200;
   /** Saved connection params for auto-reconnect */
@@ -146,7 +154,7 @@ export class GDBClient {
   private lastCommandTime = 0;
   private commandThrottleMs = 50;
 
-  constructor(gdbPath: string = "arm-none-eabi-gdb") {
+  constructor(gdbPath: string = "arm-none-eabi-gdb", private readonly observer = false) {
     this.gdbPath = gdbPath;
   }
 
@@ -192,7 +200,17 @@ export class GDBClient {
     }
     if (this.connecting) return this.connecting;
 
+    this.invalidateWatch();
     const args = ["--interpreter=mi2", "--quiet", "--nx"];
+    if (this.observer) {
+      for (const setting of ["auto-load", "remote interrupt-on-connect", "may-interrupt",
+        "may-write-memory", "may-write-registers", "may-insert-breakpoints", "may-call-functions",
+        "stack-cache", "code-cache", "remotecache", "trust-readonly-sections"]) {
+        args.push("-iex", `set ${setting} off`);
+      }
+      args.push("-iex", "set print elements 8", "-iex", "set print max-depth 2",
+        "-iex", "set print raw-values on", "-iex", "set max-value-size 4096");
+    }
     if (elfFile) args.push(elfFile);
 
     log(`[GDB] Starting: ${this.gdbPath} ${args.join(" ")}`);
@@ -200,9 +218,11 @@ export class GDBClient {
     const connecting = new Promise<GDBResponse>((resolve) => {
       const proc = this.proc = spawn(this.gdbPath, args, {
         stdio: ["pipe", "pipe", "pipe"],
+        windowsHide: true,
       });
 
       this.outputBuffer = "";
+      this.partialMiLine = "";
       this.stopEvent = null;
 
       proc.stdout?.on("data", (data: Buffer) => {
@@ -223,6 +243,7 @@ export class GDBClient {
       proc.on("exit", (code) => {
         log(`[GDB] Process exited with code ${code}`);
         if (this.proc !== proc) return;
+        this.invalidateWatch();
         this.connected = false;
         this.proc = null;
         this.pending?.resolve("");
@@ -237,7 +258,7 @@ export class GDBClient {
             this.outputBuffer = "";
             // Now send the connect command
             this.sendCommand(`target remote ${host}:${port}`, 15000).then(async (connectResult) => {
-              if (connectResult.includes("Remote debugging") || connectResult.includes("connected") || connectResult.includes("stopped")) {
+              if (!/\d+\^error\b/.test(connectResult) && (connectResult.includes("Remote debugging") || connectResult.includes("connected") || connectResult.includes("stopped"))) {
                 // Asynchronous MI lets GDB accept commands while the target
                 // runs, and lets `interrupt` actually stop it. Without this,
                 // querying a running target blocks until our timeout and the
@@ -294,9 +315,10 @@ export class GDBClient {
     return run;
   }
 
-  private async commandUnqueued(cmd: string, timeout?: number): Promise<GDBResponse> {
+  private async commandUnqueued(cmd: string, timeout?: number, preserveStopEvent = false): Promise<GDBResponse> {
     // Auto-reconnect if connection dropped
     if ((!this.proc || !this.connected) && this.lastConnectParams) {
+      if (this.observer) return { success: false, output: "", error: "Watch connection lost" };
       log("[GDB] Connection lost, attempting auto-reconnect...");
       const reconnect = await this.connect(
         this.lastConnectParams.host,
@@ -350,7 +372,7 @@ export class GDBClient {
     // Enabling `mi-async` at connect time to make interrupt work
     // natively is deferred to a follow-up (it interacts with the
     // response-detection state machine and needs care).
-    this.stopEvent = null;
+    if (!preserveStopEvent) this.stopEvent = null;
     const rawOutput = await this.sendCommand(cmd, timeout ?? (isRunCommand ? 15000 : 10000), isRunCommand);
     logRaw("gdb", cmd, rawOutput);
     const output = this.cleanMI(rawOutput);
@@ -362,15 +384,17 @@ export class GDBClient {
     if (GDBClient.REMOTE_LOSS_PATTERNS.some((p) => p.test(rawOutput))) {
       log(`[GDB] Remote loss detected in response to \`${cmd}\` — invalidating connection`);
       this.connected = false;
+      this.invalidateWatch();
     }
 
     // For run commands, check if we got a stop event
     if (isRunCommand) {
-      if (this.stopEvent) {
+      if (this.stopEvent && !rawOutput.includes("^error")) {
         return {
           success: true,
           output,
           stopReason: this.stopEvent,
+          stopId: this.stopId,
         };
       }
       // Check if target is still running (we timed out waiting)
@@ -432,7 +456,7 @@ export class GDBClient {
     if (this.stopEvent) {
       const reason = this.stopEvent;
       this.stopEvent = null;
-      return { success: true, output: `Target stopped: ${reason}`, stopReason: reason };
+      return { success: true, output: `Target stopped: ${reason}`, stopReason: reason, stopId: this.stopId };
     }
 
     // Wait for a stop event
@@ -442,7 +466,7 @@ export class GDBClient {
         if (this.stopEvent) {
           const reason = this.stopEvent;
           this.stopEvent = null;
-          resolve({ success: true, output: `Target stopped: ${reason}`, stopReason: reason });
+          resolve({ success: true, output: `Target stopped: ${reason}`, stopReason: reason, stopId: this.stopId });
           return;
         }
         if (Date.now() - startTime > timeout) {
@@ -471,6 +495,7 @@ export class GDBClient {
   private async loadSymbolsUnqueued(elfPath: string): Promise<GDBResponse> {
     const result = await this.commandUnqueued(`file ${JSON.stringify(elfPath)}`, 10000);
     if (result.success) {
+      this.invalidateWatch();
       this.symbolFile = elfPath;
       if (this.lastConnectParams) this.lastConnectParams.elfFile = elfPath;
     }
@@ -484,13 +509,47 @@ export class GDBClient {
 
   /** List threads (useful for RTOS debugging) */
   async listThreads(): Promise<GDBResponse> {
-    return this.command("info threads");
+    return this.inspectStopped("info threads");
+  }
+
+  /** Inspect the current stop without interrupting, reconnecting or consuming it. */
+  inspectStopped(command: string): Promise<GDBResponse> {
+    return this.enqueue(() => this.isConnected() && !this.targetRunning
+      ? this.commandUnqueued(command, 5000, true)
+      : Promise.resolve({ success: false, output: "", error: "Connect with gdb_connect and halt the target first." }));
+  }
+
+  setWriteWatchpoint(expression: string): Promise<GDBResponse> {
+    return this.enqueue(async () => {
+      if (!this.isConnected() || this.targetRunning) {
+        return { success: false, output: "", error: "Connect with gdb_connect and halt the target first." };
+      }
+      const result = await this.commandUnqueued(`watch -location ${expression}`, 5000, true);
+      if (!result.success || /^Hardware watchpoint \d+:/m.test(result.output)) return result;
+      const software = result.output.match(/^Watchpoint (\d+):/m)?.[1];
+      if (software) {
+        const removed = await this.commandUnqueued(`delete ${software}`, 5000, true);
+        if (!removed.success) {
+          return { success: false, output: "", error: `Hardware watchpoint unavailable. Could not remove software watchpoint #${software}; delete it before continuing.` };
+        }
+      }
+      return { success: false, output: "", error: result.output || "GDB did not confirm a hardware watchpoint." };
+    });
+  }
+
+  async watchpointBacktrace(stop: GDBResponse): Promise<string> {
+    if (stop.stopId === undefined || !/\bwatchpoint #\d+/.test(stop.stopReason ?? "")) return "";
+    return this.enqueue(async () => {
+      if (!this.isConnected() || this.targetRunning || stop.stopId !== this.stopId) return "";
+      const result = await this.commandUnqueued("bt 8", 5000, true);
+      return result.success && result.output ? `\n\n${result.output}` : "";
+    });
   }
 
   /** Read a C variable by name (requires debug symbols) */
   async readVariable(name: string, maxChars: number = 2048): Promise<VariableResponse> {
     // Restrict this convenience tool to variable paths; arbitrary GDB stays in gdb_command.
-    if (name.length > 256 || !/^[A-Za-z_]\w*(?:(?:::|\.|->)[A-Za-z_]\w*|\[\d+\])*$/.test(name)) {
+    if (name.length > 256 || !VARIABLE_PATH.test(name)) {
       return { success: false, output: "", error: "Use a variable name, member path or numeric array index; expressions and function calls are not supported." };
     }
     if (!Number.isInteger(maxChars) || maxChars < 128 || maxChars > 8192) {
@@ -517,6 +576,54 @@ export class GDBClient {
   getStatus(): { connected: boolean; targetState: "running" | "halted" | "unknown"; elfFile: string | null } {
     const connected = this.isConnected();
     return { connected, targetState: connected ? (this.targetRunning ? "running" : "halted") : "unknown", elfFile: this.symbolFile };
+  }
+
+  get watchSession(): number { return this.watchGeneration; }
+
+  private invalidateWatch(): void {
+    this.watchGeneration++;
+    this.watchFailure = undefined;
+    this.watchReader?.disconnect();
+    this.watchReader = null;
+  }
+
+  /** A secondary GDB on the same SEGGER server never executes the inferior.
+   * Attach only at a natural stop, serialized with continue/step on the owner. */
+  async prepareWatch(retry = false): Promise<GDBClient> {
+    if (!this.isConnected()) throw new Error("等待主 GDB 连接");
+    if (this.watchReader?.isConnected()) return this.watchReader;
+    if (this.targetRunning) throw new Error("等待下次停机建立观测连接");
+    return this.enqueue(async () => {
+      if (this.watchReader?.isConnected()) return this.watchReader;
+      const endpoint = this.lastConnectParams;
+      if (!endpoint || !this.isConnected() || this.targetRunning) throw new Error("等待主 GDB 停机");
+      if (this.watchFailure && !retry) throw new Error(this.watchFailure);
+      this.watchReader?.disconnect();
+      const session = this.watchGeneration;
+      const cortex = await this.commandUnqueued("info registers xpsr", 2000, true);
+      if (session !== this.watchGeneration || !this.isConnected()) throw new Error("调试会话已变更");
+      if (!cortex.success || !/\bxpsr\s+0x[\da-f]+/i.test(cortex.output)) {
+        this.watchFailure = "运行中采样需要可识别的 Cortex-M 目标";
+        throw new Error(this.watchFailure);
+      }
+      const reader = new GDBClient(this.gdbPath, true);
+      this.watchReader = reader;
+      const result = await reader.connect(endpoint.host, endpoint.port, this.symbolFile ?? undefined);
+      if (!result.success || reader !== this.watchReader) {
+        reader.disconnect();
+        if (reader !== this.watchReader) throw new Error("调试会话已变更");
+        this.watchFailure = result.error || "无法连接观测通道";
+        throw new Error(this.watchFailure);
+      }
+      return reader;
+    });
+  }
+
+  /** Recheck inside the owner's queue: a resume or disconnect may have won the race. */
+  readStoppedRegisters(): Promise<GDBResponse> {
+    return this.enqueue(() => this.isConnected() && !this.targetRunning
+      ? this.commandUnqueued("frame apply level 0 info registers", 2000, true)
+      : Promise.resolve({ success: false, output: "", error: "等待停机" }));
   }
 
   /** Get recent command history */
@@ -569,9 +676,13 @@ export class GDBClient {
 
   /** Disconnect and kill GDB process */
   disconnect(): void {
+    this.invalidateWatch();
     this.connecting = null;
     const proc = this.proc;
-    if (proc) {
+    if (proc && this.observer) {
+      // A graceful GDB quit can detach/resume the inferior. Just drop our socket.
+      proc.kill("SIGKILL");
+    } else if (proc) {
       try {
         proc.stdin?.write("quit\n");
       } catch { /* ignore */ }
@@ -587,6 +698,7 @@ export class GDBClient {
     this.pending?.resolve("");
     this.pending = null;
     this.stopEvent = null;
+    this.stopId++;
     this.targetRunning = false;
     this.symbolFile = null;
   }
@@ -595,16 +707,21 @@ export class GDBClient {
 
   private handleOutput(text: string): void {
     this.outputBuffer += text;
-
-    // Detect stop events from GDB/MI async notifications
-    // *stopped,reason="breakpoint-hit",bkptno="1",...
-    // *stopped,reason="end-stepping-range",...
-    // *stopped,reason="signal-received",signal-name="SIGTRAP",...
-    const stopMatch = text.match(/\*stopped,reason="([^"]*)"/);
-    if (stopMatch) {
-      this.stopEvent = this.formatStopReason(text);
-      this.targetRunning = false;
-      log(`[GDB] Stop event: ${this.stopEvent}`);
+    // Notifications can share a chunk or span chunks, including during a pending continue.
+    const lines = (this.partialMiLine + text).split("\n");
+    this.partialMiLine = lines.pop() ?? "";
+    for (const line of lines) {
+      if (/^\*running\b/.test(line)) {
+        this.targetRunning = true;
+        this.stopEvent = null;
+      } else if (/^\*stopped\b/.test(line)) {
+        this.targetRunning = false;
+        this.stopId++;
+        if (/\breason="/.test(line)) {
+          this.stopEvent = this.formatStopReason(line);
+          log(`[GDB] Stop event: ${this.stopEvent}`);
+        }
+      }
     }
 
     const p = this.pending;
@@ -652,10 +769,9 @@ export class GDBClient {
     // signal it is indistinguishable from any other trap, which is how someone
     // came to conclude — after 25 minutes — that watchpoints never fire at all.
     // They do; we were rendering the evidence away.
-    const wpNum = miOutput.match(/wpt=\{number="([^"]*)"/)?.[1]
-      ?? miOutput.match(/hw-[arw]wpt=\{number="([^"]*)"/)?.[1];
-    const wpExpr = miOutput.match(/wpt=\{number="[^"]*",exp="([^"]*)"/)?.[1]
-      ?? miOutput.match(/hw-[arw]wpt=\{number="[^"]*",exp="([^"]*)"/)?.[1];
+    const watchpoint = miOutput.match(/\b(?:hw-[arw])?wpt=\{number="([^"]*)"(?:,exp="((?:[^"\\]|\\.)*)")?/);
+    const wpNum = watchpoint?.[1];
+    const wpExpr = watchpoint?.[2];
     const wpOld = miOutput.match(/value=\{old="([^"]*)"/)?.[1];
     const wpNew = miOutput.match(/value=\{(?:old="[^"]*",)?new="([^"]*)"/)?.[1];
 
@@ -727,7 +843,9 @@ export class GDBClient {
       // ~"text\n" → text  (console output)
       const consoleMatch = trimmed.match(/^~"(.*)"$/);
       if (consoleMatch) {
-        lines.push(consoleMatch[1].replace(/\\n$/, "").replace(/\\t/g, "\t").replace(/\\"/g, '"'));
+        // A frame-scoped register dump can be one MI string containing many lines.
+        const escapes: Record<string, string> = { n: "\n", t: "\t", r: "\r", '"': '"', "\\": "\\" };
+        lines.push(consoleMatch[1].replace(/\\([ntr"\\])/g, (_, ch: string) => escapes[ch]).replace(/\n$/, ""));
         continue;
       }
 

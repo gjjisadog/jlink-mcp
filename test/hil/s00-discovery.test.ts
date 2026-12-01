@@ -48,18 +48,9 @@ describe("S0 — discovery and configuration", { skip: !ON_HIL_RUNNER && "requir
     assert.match(await hil.expectOk("get_config"), new RegExp(NRF52840.device, "i"));
   });
 
-  test("an unknown device fails without hanging", async () => {
-    await hil.expectOk("set_device", { device: "DEFINITELY_NOT_A_PART" });
-    const started = Date.now();
-    const out = await hil.call("halt");
-    const elapsed = Date.now() - started;
-
-    // The contract is a structured answer in bounded time. J-Link's own
-    // timeout is 30s, so anything past that means we hung rather than failed.
-    assert.ok(elapsed < 40_000, `took ${elapsed}ms — should fail fast`);
-    assert.ok(out.trim().length > 0, "silent failure gives an LLM nothing to act on");
-    record("hil-bad-device-halt.txt", out);
-
-    await hil.expectOk("set_device", { device: NRF52840.device });
+  test("rejecting an unknown device preserves the working target", async () => {
+    const out = await hil.call("set_device", { device: "DEFINITELY_NOT_A_PART" });
+    assert.match(out, /DEFINITELY_NOT_A_PART.*JLINK_INSTALL_DIR/);
+    assert.match(await hil.expectOk("get_config"), new RegExp(NRF52840.device, "i"));
   });
 });

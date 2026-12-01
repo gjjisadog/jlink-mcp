@@ -7,17 +7,20 @@ import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js'
 
 const directory = path.resolve(process.argv[2]);
 const command = path.join(directory, 'runtime', 'node.exe');
-const server = path.join(directory, 'app', 'standalone.js');
+const launcher = path.join(directory, 'start.cjs');
+const jlinkDirectory = path.resolve(process.argv[3]);
 const config = readFileSync(path.join(directory, 'codex-mcp.toml'), 'utf8');
 assert.ok(config.includes(JSON.stringify(command.replaceAll('\\', '/'))));
-assert.ok(config.includes(JSON.stringify(server.replaceAll('\\', '/'))));
-const env = { ...process.env, PROBE_TYPE: 'jlink' };
+assert.ok(config.includes(JSON.stringify(launcher.replaceAll('\\', '/'))));
+const env = { ...process.env, PROBE_TYPE: 'jlink', JLINK_INSTALL_DIR: path.join(directory, 'wrong-jlink') };
 delete env.JLINK_DEVICE;
 delete env.SVD_PATH;
-const transport = new StdioClientTransport({ command, args: [server], cwd: directory, env, stderr: 'pipe' });
+const transport = new StdioClientTransport({ command, args: [launcher], cwd: directory, env, stderr: 'pipe' });
 const client = new Client({ name: 'windows-offline-install-check', version: '1.0.0' });
 try {
   await client.connect(transport);
+  const setup = await client.callTool({ name: 'check_setup', arguments: {} });
+  assert.ok(setup.content[0].text.includes(`J-Link software found at ${jlinkDirectory}`));
   const sourcePackage = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8'));
   assert.equal(client.getServerVersion().name, sourcePackage.name);
   assert.equal(client.getServerVersion().version, sourcePackage.version);
@@ -40,10 +43,25 @@ try {
   assert.equal(register.resetValue, '0x00000000');
   const invalid = await client.callTool({ name: 'set_breakpoint', arguments: { symbol: 'main', address: '0x44' } });
   assert.equal(invalid.isError, true);
-  await client.callTool({ name: 'set_device', arguments: { device: 'GD32H779ZWT7' } });
   const noSession = await client.callTool({ name: 'read_variable', arguments: { name: 'motor_speed' } });
   assert.equal(noSession.isError, true);
   console.log(JSON.stringify({ server: client.getServerVersion(), toolCount: tools.length, device: state.device }));
 } finally {
   await client.close();
+}
+
+const batch = new StdioClientTransport({
+  command: process.env.ComSpec || 'cmd.exe',
+  args: ['/d', '/c', 'run.cmd'],
+  cwd: directory,
+  env,
+  stderr: 'pipe',
+});
+const batchClient = new Client({ name: 'windows-run-cmd-check', version: '1.0.0' });
+try {
+  await batchClient.connect(batch);
+  const setup = await batchClient.callTool({ name: 'check_setup', arguments: {} });
+  assert.ok(setup.content[0].text.includes(`J-Link software found at ${jlinkDirectory}`));
+} finally {
+  await batchClient.close();
 }

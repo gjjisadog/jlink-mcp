@@ -1,3 +1,3 @@
 @echo off
-"%~dp0runtime\node.exe" "%~dp0app\standalone.js" %*
+"%~dp0runtime\node.exe" "%~dp0start.cjs" %*
 exit /b %errorlevel%

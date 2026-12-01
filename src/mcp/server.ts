@@ -5,7 +5,8 @@ import { ProbeBackend, parseLittleEndian32 } from "../probe/backend";
 import { packageVersion } from "../utils/version";
 import { createProbeBackend, JLinkBackend, ProbeFactoryConfig } from "../probe/factory";
 import { unlockMethod } from "../probe/unlock";
-import { GDBClient } from "../gdb/gdb-client";
+import { GDBClient, VARIABLE_PATH } from "../gdb/gdb-client";
+import { WatchDashboard } from "../watch/dashboard";
 import { RTTClient, ParsedLogLine } from "../rtt/rtt-client";
 import { TelnetProxy } from "../telnet/telnet-proxy";
 import { SvdRegistry, SvdRegister, decodeValue, formatDecoded } from "../svd";
@@ -20,6 +21,7 @@ export class JLinkMcpServer {
   private rttClient: RTTClient;
   private telnetProxy: TelnetProxy;
   private svd: SvdRegistry;
+  private dashboard: WatchDashboard;
   private programmingQueue: Promise<unknown> = Promise.resolve();
 
   constructor(probeConfig?: ProbeFactoryConfig, rttPort?: number, telnetConfig?: { listenPort?: number; sourceHost?: string; sourcePort?: number }, gdbPath?: string, svdPath?: string) {
@@ -31,6 +33,7 @@ export class JLinkMcpServer {
 
     this.gdb = new GDBClient(gdbPath || "arm-none-eabi-gdb");
     this.svd = new SvdRegistry(svdPath);
+    this.dashboard = new WatchDashboard(this.gdb, this.probe, () => this.svd);
     // Let the probe backend route CPU-control and read commands through
     // the GDB session when it's connected, instead of spawning a
     // competing probe-CLI process that would evict the GDB server.
@@ -57,9 +60,10 @@ export class JLinkMcpServer {
    * Returns an MCP error response if device is not configured, or null if OK.
    * Call at the top of any tool handler that talks to hardware.
    */
-  private requireDevice(): { content: [{ type: "text"; text: string }] } | null {
+  private async requireDevice(): Promise<{ isError: true; content: [{ type: "text"; text: string }] } | null> {
     if (!this.probe.isDeviceConfigured()) {
       return {
+        isError: true,
         content: [{
           type: "text",
           // Points at the tool that answers this rather than listing six part
@@ -72,6 +76,10 @@ export class JLinkMcpServer {
             `check_setup reports everything else that needs doing.`,
         }],
       };
+    }
+    if (this.probe instanceof JLinkBackend) {
+      const error = await this.probe.checkDevice(this.probe.getDeviceName());
+      if (error) return { isError: true, content: [{ type: "text", text: error }] };
     }
     return null;
   }
@@ -153,11 +161,14 @@ export class JLinkMcpServer {
 
         const device = probe.getDeviceName();
         const haveDevice = probe.isDeviceConfigured();
-        lines.push(haveDevice
+        const deviceError = haveDevice && install.ok && probe instanceof JLinkBackend
+          ? await probe.checkDevice(device)
+          : undefined;
+        lines.push(deviceError ? `BLOCK target device — ${deviceError}` : haveDevice
           ? `OK    target device — ${device}`
           : `BLOCK target device — not set. Find the exact name with search_devices, then set_device. ` +
             `The name must match exactly; a wrong one fails like broken hardware.`);
-        blocked ||= !haveDevice;
+        blocked ||= !haveDevice || !!deviceError;
 
         // Not blocking. These cost you readable output, not a working session.
         const svdWhy = this.svd.unavailableReason();
@@ -225,14 +236,17 @@ export class JLinkMcpServer {
         limit: z.number().min(1).max(100).optional().describe("Maximum results (default 40)"),
       },
       async ({ query, limit }) => {
-        const probeAny = this.probe as unknown as { listSupportedDevices?: () => Promise<Array<{ manufacturer: string; name: string; core: string; flashSize: number; ramSize: number }>> };
-        if (!probeAny.listSupportedDevices) {
-          return { content: [{ type: "text", text: `${this.probe.displayName} does not publish a device list.` }] };
+        if (!(probe instanceof JLinkBackend)) {
+          return { content: [{ type: "text", text: `${probe.displayName} does not publish a device list.` }] };
         }
-
-        const all = await probeAny.listSupportedDevices();
+        const install = probe.checkInstallation();
+        if (!install.ok) {
+          return { isError: true, content: [{ type: "text", text: [install.detail, install.suggestedAction].join(" ") }] };
+        }
+        const all = await probe.listSupportedDevices();
         if (all.length === 0) {
-          return { content: [{ type: "text", text: "Could not read the device list from the J-Link DLL." }] };
+          return { isError: true, content: [{ type: "text", text:
+            `Could not read the device list. ${install.detail}. Check JLINK_INSTALL_DIR and restart the MCP server.` }] };
         }
 
         const q = query.trim().toLowerCase();
@@ -272,8 +286,13 @@ export class JLinkMcpServer {
         device: z.string().describe("Target device name (e.g., 'nRF52840_XXAA', 'STM32F407VG')"),
       },
       async ({ device }) => this.queueProgramming(async () => {
+        if (probe instanceof JLinkBackend) {
+          device = device.trim();
+          const error = await probe.checkDevice(device);
+          if (error) return { isError: true, content: [{ type: "text", text: error }] };
+        }
         probe.setDevice(device);
-        return { content: [{ type: "text", text: `Device set to "${device}". You can now use all debugging tools.` }] };
+        return { content: [{ type: "text", text: `Device set to "${device}".` }] };
       })
     );
 
@@ -301,7 +320,7 @@ export class JLinkMcpServer {
       `One-call setup: starts GDB server via ${probe.displayName}, connects RTT (if supported), waits for initial output. This is the recommended first tool to call. If no device is configured, use list_devices and set_device first.`,
       {},
       async () => {
-        const guard = this.requireDevice();
+        const guard = await this.requireDevice();
         if (guard) return guard;
         await this.ensureGdbSession();
         const steps: string[] = [];
@@ -309,7 +328,7 @@ export class JLinkMcpServer {
         if (!probe.isGDBServerRunning()) {
           const gdbResult = await probe.startGDBServer();
           steps.push(gdbResult.success ? `GDB Server: started (${probe.displayName})` : `GDB Server: ${gdbResult.message}`);
-          if (!gdbResult.success) return { content: [{ type: "text", text: steps.join("\n") }] };
+          if (!gdbResult.success) return { isError: true, content: [{ type: "text", text: steps.join("\n") }] };
           if (!(probe instanceof JLinkBackend)) await sleep(2000);
         } else {
           steps.push("GDB Server: already running");
@@ -380,7 +399,7 @@ export class JLinkMcpServer {
       "Capture complete device state: CPU registers (compact), fault status, recent RTT output, and stack dump.",
       { rttLines: z.number().min(0).max(200).optional().describe("RTT lines to include (default 30)") },
       async ({ rttLines }) => {
-        const guard = this.requireDevice();
+        const guard = await this.requireDevice();
         if (guard) return guard;
         await this.ensureGdbSession();
         const sections: string[] = [];
@@ -428,10 +447,10 @@ export class JLinkMcpServer {
 
     this.server.tool(
       "diagnose_crash",
-      "Auto-read and decode ARM Cortex-M fault registers (CFSR, HFSR, MMFAR, BFAR), exception stack frame, and recent errors.",
+      "Halt and decode ARM Cortex-M faults, recover the exception frame, and map its stacked PC to source when the matching debug ELF is loaded.",
       {},
       async () => {
-        const guard = this.requireDevice();
+        const guard = await this.requireDevice();
         if (guard) return guard;
         await this.ensureGdbSession();
         const sections: string[] = ["## Crash Diagnosis"];
@@ -455,12 +474,12 @@ export class JLinkMcpServer {
         }
 
         const regResult = await probe.readAllRegisters();
-        const regs = probe.parseRegisters(regResult.rawOutput);
+        const regs = regResult.success ? probe.parseRegisters(regResult.rawOutput) : null;
         if (regs) {
           sections.push("\n### CPU State");
           sections.push(probe.formatRegistersCompact(regs));
           const ipsr = regs["IPSR"];
-          if (ipsr && ipsr !== "0x000" && ipsr !== "0x00000000") {
+          if (parseInt(ipsr, 16) > 0) {
             sections.push(`\n⚠ CPU is in exception handler (IPSR=${ipsr})`);
           }
         }
@@ -490,62 +509,10 @@ export class JLinkMcpServer {
         }
         sections.push(faultData.decoded);
 
-        // Only unwind a frame if one exists.
-        //
-        // The stacked frame is written by the CPU when it takes an exception.
-        // With no exception there is nothing there, and the words at SP are
-        // ordinary locals — so this read uninitialised stack on a healthy
-        // device and announced "Faulting instruction at PC=0x13c8208d", an
-        // address outside a 2 MB flash, three lines after saying "No faults
-        // detected". A fabricated address is worse than no address: it sends
-        // the reader hunting through code that never ran.
-        //
-        // IPSR is the CPU's own answer to "am I in an exception", and the
-        // fault status registers are the answer to "was it a fault". Either
-        // will do; neither means there is no frame to read.
-        const ipsrVal = regs?.["IPSR"] ? parseInt(regs["IPSR"], 16) : 0;
-        const faulted = faultData.result.success &&
-          (faultData.raw.cfsr !== 0 || faultData.raw.hfsr !== 0);
-        const inException = ipsrVal !== 0;
-
-        if (regs && !inException && !faulted) {
-          sections.push(
-            "\n### Exception Stack Frame",
-            "Not read: the CPU is not in an exception (IPSR=0) and no fault bits are set, so no " +
-            "exception frame has been stacked. The words at SP are ordinary locals, and reading " +
-            "them as a frame would invent a faulting address that never existed.");
-        }
-
-        if (regs && (inException || faulted)) {
-          const spAddr = regs["PSP"] && regs["PSP"] !== "0x00000000"
-            ? parseInt(regs["PSP"], 16)
-            : parseInt(regs["MSP"] || "0", 16);
-          if (spAddr > 0 && spAddr < 0xFFFFFFFF) {
-            const frameResult = await probe.readMemory(spAddr, 32);
-            const frameDump = probe.parseMemoryDump(frameResult.rawOutput);
-            if (frameDump.length > 0) {
-              sections.push("\n### Exception Stack Frame");
-              const allBytes = frameDump.map((d) => d.hex).join(" ");
-              const bytes = allBytes.split(/\s+/).filter(Boolean);
-              if (bytes.length >= 32) {
-                const frameRegs = ["R0", "R1", "R2", "R3", "R12", "LR", "PC", "xPSR"];
-                for (let i = 0; i < frameRegs.length; i++) {
-                  const offset = i * 4;
-                  if (offset + 3 < bytes.length) {
-                    const val = [bytes[offset+3], bytes[offset+2], bytes[offset+1], bytes[offset]].join("");
-                    sections.push(`  ${frameRegs[i].padEnd(5)} = 0x${val}`);
-                  }
-                }
-                if (bytes.length >= 28) {
-                  const faultPC = [bytes[27], bytes[26], bytes[25], bytes[24]].join("");
-                  sections.push(`\n→ Faulting instruction at PC=0x${faultPC}`);
-                }
-              } else {
-                sections.push(frameDump.map((d) => `${d.address}: ${d.hex}`).join("\n"));
-              }
-            }
-          }
-        }
+        sections.push("\n### Exception Stack Frame");
+        sections.push(halted.success && regs
+          ? await this.describeExceptionFrame(regs, faultData.result.success ? faultData.raw.cfsr : undefined)
+          : "Unavailable: could not halt the target or read its core registers.");
 
         const errLines = this.rttClient.search({ level: "err", count: 10 });
         const wrnLines = this.rttClient.search({ level: "wrn", count: 5 });
@@ -568,7 +535,7 @@ export class JLinkMcpServer {
       `Halt the target and read its registers via ${probe.displayName}. Returns the probe name and a compact register summary. Leaves the target HALTED — call resume when you are done.`,
       {},
       async () => {
-        const guard = this.requireDevice();
+        const guard = await this.requireDevice();
         if (guard) return guard;
         await this.ensureGdbSession();
         const result = await probe.getDeviceInfo();
@@ -582,7 +549,7 @@ export class JLinkMcpServer {
 
     this.server.tool("halt", "Halt the target CPU", {},
       async () => {
-        const g = this.requireDevice(); if (g) return g;
+        const g = await this.requireDevice(); if (g) return g;
         await this.ensureGdbSession();
         const r = await probe.halt();
         return { content: [{ type: "text", text: r.success ? "CPU halted" : `Failed: ${r.output}` }] };
@@ -591,7 +558,7 @@ export class JLinkMcpServer {
 
     this.server.tool("resume", "Resume the target CPU", {},
       async () => {
-        const g = this.requireDevice(); if (g) return g;
+        const g = await this.requireDevice(); if (g) return g;
         await this.ensureGdbSession();
         const r = await probe.resume();
         return { content: [{ type: "text", text: r.success ? "CPU resumed" : `Failed: ${r.output}` }] };
@@ -611,7 +578,7 @@ export class JLinkMcpServer {
         ),
       },
       async ({ halt, strategy }) => {
-        const g = this.requireDevice(); if (g) return g;
+        const g = await this.requireDevice(); if (g) return g;
         await this.ensureGdbSession();
         const r = await probe.reset(halt ?? false, strategy);
         // `r.output` is empty for a command the GDB client refused, so
@@ -641,7 +608,7 @@ export class JLinkMcpServer {
     this.server.tool("step", "Step one CPU instruction",
       {},
       async () => {
-        const g = this.requireDevice(); if (g) return g;
+        const g = await this.requireDevice(); if (g) return g;
         await this.ensureGdbSession();
         const r = await probe.step();
         const regs = probe.parseRegisters(r.rawOutput);
@@ -660,7 +627,7 @@ export class JLinkMcpServer {
         length: z.number().min(1).max(4096).describe("Bytes to read (max 4096)"),
       },
       async ({ address, length }) => {
-        const g = this.requireDevice(); if (g) return g;
+        const g = await this.requireDevice(); if (g) return g;
         await this.ensureGdbSession();
         const addr = parseInt(address, 16);
         if (isNaN(addr)) return { content: [{ type: "text", text: "Error: invalid hex address" }] };
@@ -677,7 +644,7 @@ export class JLinkMcpServer {
         value: z.string().describe("Hex value (e.g., '0xDEADBEEF')"),
       },
       async ({ address, value }) => {
-        const g = this.requireDevice(); if (g) return g;
+        const g = await this.requireDevice(); if (g) return g;
         await this.ensureGdbSession();
         const addr = parseInt(address, 16), val = parseInt(value, 16);
         if (isNaN(addr) || isNaN(val)) return { content: [{ type: "text", text: "Error: invalid hex" }] };
@@ -692,7 +659,7 @@ export class JLinkMcpServer {
 
     this.server.tool("read_registers", "Read all CPU registers (compact format, FP only if non-zero).", {},
       async () => {
-        const g = this.requireDevice(); if (g) return g;
+        const g = await this.requireDevice(); if (g) return g;
         await this.ensureGdbSession();
         const r = await probe.readAllRegisters();
         const regs = probe.parseRegisters(r.rawOutput);
@@ -704,7 +671,7 @@ export class JLinkMcpServer {
     this.server.tool("read_register", "Read a specific CPU register by name",
       { register: z.string().describe("Register name (e.g., 'PC', 'SP', 'R0')") },
       async ({ register }) => {
-        const g = this.requireDevice(); if (g) return g;
+        const g = await this.requireDevice(); if (g) return g;
         await this.ensureGdbSession();
         const r = await probe.readRegister(register);
         return { content: [{ type: "text", text: JLinkMcpServer.resultText(r, "Could not read register") }] };
@@ -749,7 +716,7 @@ export class JLinkMcpServer {
           }
           return this.runUnlock({ filePath, baseAddress: baseAddress === undefined ? undefined : parseInt(baseAddress, 16) });
         }
-        const g = this.requireDevice(); if (g) return g;
+        const g = await this.requireDevice(); if (g) return g;
         const addr = baseAddress ? parseInt(baseAddress, 16) : undefined;
         const result = await this.queueProgramming(() => this.withGdbSessionRestored("flashing", async () => {
           const r = await probe.flash(filePath, addr);
@@ -761,7 +728,7 @@ export class JLinkMcpServer {
 
     this.server.tool("erase", "Erase target flash memory", {},
       async () => {
-        const g = this.requireDevice(); if (g) return g;
+        const g = await this.requireDevice(); if (g) return g;
         const result = await this.queueProgramming(() => this.withGdbSessionRestored("erasing", async () => {
           const r = await probe.erase();
           return { success: r.success, text: r.success ? "Chip erased" : `Erase failed: ${JLinkMcpServer.resultText(r, "unknown error")}` };
@@ -832,7 +799,7 @@ export class JLinkMcpServer {
         const why = this.svd.unavailableReason();
         if (why) return { content: [{ type: "text", text: why + this.hint("svd",
           "Set SVD_PATH (or jlinkMcp.svdPath) to a CMSIS-SVD file for this part to get named fields and decoded values.") }] };
-        const g = this.requireDevice(); if (g) return g;
+        const g = await this.requireDevice(); if (g) return g;
         await this.ensureGdbSession();
 
         const p = this.svd.findPeripheral(peripheral);
@@ -890,7 +857,7 @@ export class JLinkMcpServer {
           if (isNaN(parsed)) return { content: [{ type: "text", text: `Not a hex value: ${value}` }] };
           v = parsed >>> 0;
         } else {
-          const g = this.requireDevice(); if (g) return g;
+          const g = await this.requireDevice(); if (g) return g;
           await this.ensureGdbSession();
           const r = await probe.readMemory(reg.address, 4);
           const bytes = probe.parseMemoryDump(r.rawOutput).flatMap((d) => d.hex.split(/\s+/)).filter(Boolean);
@@ -920,7 +887,7 @@ export class JLinkMcpServer {
             (symbol !== undefined && !/^[A-Za-z_]\w*(?:::[A-Za-z_]\w*)*$/.test(symbol))) {
           return { isError: true, content: [{ type: "text", text: "Provide exactly one valid hex address or function name." }] };
         }
-        const g = this.requireDevice(); if (g) return g;
+        const g = await this.requireDevice(); if (g) return g;
         await this.ensureGdbSession();
         let addr = address === undefined ? undefined : parseInt(address, 16);
         if (symbol !== undefined) {
@@ -954,11 +921,39 @@ export class JLinkMcpServer {
       }
     );
 
+    this.server.tool("set_watchpoint",
+      "Create a hardware write watchpoint in a halted GDB session. Resume with gdb_command and use gdb_wait if needed. Delete it with gdb_command 'delete N'.",
+      {
+        name: z.string().min(1).max(256).optional().describe("Variable path such as state.error, with matching ELF symbols"),
+        address: z.string().regex(/^0x[\da-f]{1,8}$/i).optional().describe("Hex memory address"),
+        size: z.union([z.literal(1), z.literal(2), z.literal(4)]).optional().describe("Address watch size in bytes (default 4)"),
+      },
+      async ({ name, address, size }) => {
+        if ((name === undefined) === (address === undefined) || (name !== undefined && (size !== undefined || !VARIABLE_PATH.test(name)))) {
+          return { isError: true, content: [{ type: "text", text: "Provide a variable path or a hex address, with size only for an address." }] };
+        }
+        let expression = name;
+        if (address !== undefined) {
+          const width = size ?? 4;
+          const location = Number(address);
+          if (!/^0x[\da-f]{1,8}$/i.test(address) || location % width !== 0) {
+            return { isError: true, content: [{ type: "text", text: "Provide a 32-bit hex address aligned to the watch size." }] };
+          }
+          const type = { 1: "unsigned char", 2: "unsigned short", 4: "unsigned int" }[width];
+          expression = `*(${type} *)${address}`;
+        }
+        const result = await this.gdb.setWriteWatchpoint(expression!);
+        return { isError: !result.success || undefined, content: [{ type: "text", text: result.success
+          ? `${result.output}\nGDB will verify hardware insertion when execution resumes.`
+          : JLinkMcpServer.resultText(result, "Could not set a hardware watchpoint.") }] };
+      }
+    );
+
     this.server.tool("clear_breakpoints",
       "Clear all breakpoints, including any left armed in the debug hardware by an earlier session",
       {},
       async () => {
-        const g = this.requireDevice(); if (g) return g;
+        const g = await this.requireDevice(); if (g) return g;
         await this.ensureGdbSession();
         // Clearing the debugger's own list is not enough. A comparator armed
         // by a session that has since exited is invisible to `delete`, stays
@@ -982,8 +977,8 @@ export class JLinkMcpServer {
     // ═══════════════════════════════════════════════════════════════
 
     this.server.tool("gdb_server_start", `Start ${probe.displayName} GDB server`, {},
-      async () => { const g = this.requireDevice(); if (g) return g;
-        await this.ensureGdbSession(); const r = await probe.startGDBServer(); return { content: [{ type: "text", text: r.message }] }; }
+      async () => { const g = await this.requireDevice(); if (g) return g;
+        await this.ensureGdbSession(); const r = await probe.startGDBServer(); return { isError: !r.success, content: [{ type: "text", text: r.message }] }; }
     );
 
     this.server.tool("gdb_server_stop", `Stop ${probe.displayName} GDB server and disconnect RTT`, {},
@@ -1018,9 +1013,9 @@ export class JLinkMcpServer {
       async ({ elfFile, host, port }) => {
         // Auto-start GDB server if not running
         if (!probe.isGDBServerRunning()) {
-          const g = this.requireDevice(); if (g) return g;
+          const g = await this.requireDevice(); if (g) return g;
           const startResult = await probe.startGDBServer();
-          if (!startResult.success) return { content: [{ type: "text", text: `Failed to start GDB server: ${startResult.message}` }] };
+          if (!startResult.success) return { isError: true, content: [{ type: "text", text: `Failed to start GDB server: ${startResult.message}` }] };
           if (!(probe instanceof JLinkBackend)) await sleep(2000); // Wait for server to bind port
         }
         const gdbPort = port ?? probe.getGDBServerStatus().gdbPort;
@@ -1042,9 +1037,10 @@ export class JLinkMcpServer {
         let text = result.output;
         if (result.stopReason && result.stopReason !== "running") {
           text += `\n\nStopped: ${result.stopReason}`;
+          text += await this.gdb.watchpointBacktrace(result);
         }
         if (result.error) text += `\nError: ${result.error}`;
-        return { content: [{ type: "text", text: text || "(no output)" }] };
+        return { isError: !result.success || undefined, content: [{ type: "text", text: text || "(no output)" }] };
       }
     );
 
@@ -1059,7 +1055,9 @@ export class JLinkMcpServer {
           return { content: [{ type: "text", text: "GDB not connected" }] };
         }
         const result = await this.gdb.wait(timeout ?? 30000);
-        return { content: [{ type: "text", text: result.stopReason === "running" ? "Target still running" : `${result.output}` }] };
+        const text = result.stopReason === "running" ? "Target still running" :
+          JLinkMcpServer.resultText(result, "No stop event") + await this.gdb.watchpointBacktrace(result);
+        return { isError: !result.success || undefined, content: [{ type: "text", text }] };
       }
     );
 
@@ -1093,6 +1091,20 @@ export class JLinkMcpServer {
       }
     );
 
+    this.server.tool("open_watch_dashboard",
+      "Return the local read-only watch URL to open in a sidebar browser or a normal browser. Reuse this MCP session. For live global variables on Cortex-M with J-Link, load the matching ELF and call while halted once before resuming. Never halts the target.",
+      {}, async () => {
+        const url = await this.dashboard.open();
+        let status = "";
+        try {
+          const snapshot = await this.dashboard.sample([], true);
+          if (snapshot.channel) status = "\n" + snapshot.channel;
+        }
+        catch (e) { status = "\n" + (e instanceof Error ? e.message : String(e)); }
+        return { content: [{ type: "text", text: url + status }] };
+      }
+    );
+
     this.server.tool("read_variable",
       "Read a variable's address, type and bounded value using existing GDB symbols. Accepts names, members and numeric array indexes; halt the target first. Arrays are limited to 16 elements and nesting to 3 levels.",
       {
@@ -1100,7 +1112,7 @@ export class JLinkMcpServer {
         maxChars: z.number().int().min(128).max(8192).optional().describe("Maximum value text length (default 2048)"),
       },
       async ({ name, maxChars }) => {
-        const g = this.requireDevice(); if (g) return g;
+        const g = await this.requireDevice(); if (g) return g;
         await this.ensureGdbSession();
         const result = await this.gdb.readVariable(name, maxChars);
         if (!result.success) return { isError: true, content: [{ type: "text", text: JLinkMcpServer.resultText(result, "Could not read variable; load matching ELF symbols and halt first.") }] };
@@ -1133,6 +1145,20 @@ export class JLinkMcpServer {
         return { content: [{ type: "text", text: text + (unresolved
           ? this.hint("elf", 'No symbols: gdb_load { elfFile: "..." } for names and file:line.', true)
           : "") }] };
+      }
+    );
+
+    this.server.tool("freertos_snapshot",
+      "List FreeRTOS tasks and their top frames through an RTOS-aware GDB server. Halt first. GDB marks the selected task with '*'.",
+      {},
+      async () => {
+        const result = await this.gdb.listThreads();
+        if (!result.success) {
+          return { isError: true, content: [{ type: "text", text: JLinkMcpServer.resultText(result, "Could not list GDB threads.") }] };
+        }
+        const text = "GDB thread snapshot (* = selected thread)\n" + result.output +
+          "\n\nTask names and frames depend on the GDB server and matching ELF. If only the CPU thread appears, enable FreeRTOS awareness (JLINK_RTOS_PLUGIN or OpenOCD RTOS configuration).";
+        return { content: [{ type: "text", text }] };
       }
     );
 
@@ -1247,7 +1273,7 @@ export class JLinkMcpServer {
           "Defaults to JLINK_RTT_ADDR if that is set."),
       },
       async ({ address }) => {
-        const g = this.requireDevice(); if (g) return g;
+        const g = await this.requireDevice(); if (g) return g;
         await this.ensureGdbSession();
 
         // Pointers on a stopped CPU describe a moment, not a trend.
@@ -1359,7 +1385,7 @@ export class JLinkMcpServer {
     this.server.tool("probe_command", `Execute raw ${probe.displayName} commands`,
       { commands: z.array(z.string()).describe("Commands to execute") },
       async ({ commands }) => {
-        const g = this.requireDevice(); if (g) return g;
+        const g = await this.requireDevice(); if (g) return g;
         await this.ensureGdbSession();
         const r = await probe.executeRaw(commands);
 
@@ -1377,7 +1403,7 @@ export class JLinkMcpServer {
         // had in its hand.
         const transcript = (r.rawOutput || r.output || "").trimEnd();
         const note = !r.success && r.error ? `\n\n[tool note] ${r.error}` : "";
-        return { content: [{ type: "text", text: (transcript || "(no output)") + note }] };
+        return { isError: !r.success, content: [{ type: "text", text: transcript ? transcript + note : r.error || "(no output)" }] };
       }
     );
 
@@ -1584,6 +1610,81 @@ export class JLinkMcpServer {
       notes.push("WARNING: could not disarm debug hardware");
     }
     return ` (${notes.join("; ")})`;
+  }
+
+  private async describeExceptionFrame(regs: Record<string, string>, cfsr?: number): Promise<string> {
+    const ipsr = parseInt(regs.IPSR, 16);
+    if (!ipsr) return "Unavailable: no active exception confirmed by IPSR.";
+    // MSTKERR, MLSPERR, STKERR and LSPERR invalidate a simple stack-frame read.
+    if (cfsr !== undefined && (cfsr & 0x3030)) {
+      return "Unavailable: fault status reports an error stacking exception state.";
+    }
+
+    let excReturn = parseInt(regs.LR, 16);
+    let handlerEntrySp: number | undefined;
+    if (this.gdb.getStatus().targetState === "halted") {
+      // GDB may recover the handler's entry SP and LR after its prologue.
+      const frame = await this.gdb.inspectStopped("frame apply level 0 info frame");
+      if (frame.success) {
+        const savedPc = frame.output.match(/\bsaved pc = (0x[\da-f]+)\b/i)?.[1];
+        const previousSp = frame.output.match(/\bPrevious frame's sp is (0x[\da-f]+)\b/i)?.[1];
+        if (savedPc && previousSp && /^0xffffffe[19d]$|^0xfffffff[19d]$/i.test(savedPc)) {
+          excReturn = Number(savedPc);
+          handlerEntrySp = Number(previousSp);
+        }
+      }
+    }
+    if (!/^ffffffe[19d]$|^fffffff[19d]$/.test(excReturn.toString(16))) {
+      return "Unavailable: no supported EXC_RETURN value in the handler frame.";
+    }
+
+    const stack = excReturn & 4 ? "PSP" : "MSP";
+    const sp = stack === "MSP" && handlerEntrySp !== undefined ? handlerEntrySp : parseInt(regs[stack], 16);
+    if (!Number.isInteger(sp) || sp <= 0 || sp > 0xffffffe0 || sp % 4 !== 0) {
+      return `Unavailable: ${stack} is missing or is not a valid aligned stack address.`;
+    }
+
+    // The eight integer words start at SP in both the basic and FPU frames.
+    const result = await this.probe.readMemory(sp, 32);
+    const bytes: string[] = [];
+    if (result.success) {
+      for (const line of this.probe.parseMemoryDump(result.rawOutput)) {
+        if (parseInt(line.address, 16) !== sp + bytes.length) break;
+        bytes.push(...line.hex.split(/\s+/));
+        if (bytes.length >= 32) break;
+      }
+    }
+    if (bytes.length < 32) return `Unavailable: could not read 32 contiguous bytes from ${stack}.`;
+
+    const pc = parseLittleEndian32(bytes, 24);
+    const xpsr = parseLittleEndian32(bytes, 28);
+    const returnsToThread = Boolean(excReturn & 8);
+    if (!(xpsr & 0x01000000) || (pc & 1) || returnsToThread !== ((xpsr & 0x1ff) === 0)) {
+      return `Unavailable: words at ${stack} do not match the expected exception frame (check for a modified handler stack).`;
+    }
+
+    const hex = (value: number) => `0x${value.toString(16).padStart(8, "0")}`;
+    const lines = [`${stack}=${hex(sp)} (EXC_RETURN=${hex(excReturn)}, ${excReturn & 16 ? "basic" : "extended"} frame)`];
+    if (stack === "MSP" && handlerEntrySp === undefined) {
+      lines.push("Using the live MSP; a handler that adjusted MSP may require an unwound frame.");
+    }
+    ["R0", "R1", "R2", "R3", "R12", "LR", "PC", "xPSR"].forEach((name, i) => {
+      lines.push(`  ${name.padEnd(5)} = ${hex(parseLittleEndian32(bytes, i * 4))}`);
+    });
+    if (cfsr === undefined || (cfsr & 0x400) || ipsr < 3 || ipsr > 7) {
+      lines.push(`\n→ Stacked PC=${hex(pc)} (the faulting instruction is not confirmed)`);
+    } else {
+      lines.push(`\n→ Faulting instruction at PC=${hex(pc)}`);
+    }
+    if (!this.gdb.getStatus().elfFile) {
+      lines.push("Source unavailable: load the matching debug ELF with gdb_load.");
+    } else {
+      const source = await this.gdb.inspectStopped(`info line *${hex(pc)}`);
+      lines.push(source.success && /^Line \d+ of /m.test(source.output)
+        ? `Source: ${source.output}`
+        : "Source unavailable: GDB returned no source line for the stacked PC.");
+    }
+    return lines.join("\n");
   }
 
   /**
@@ -1854,6 +1955,7 @@ Start by checking list_devices, then set_device, then start_debug_session.` }}],
   }
 
   dispose(): void {
+    this.dashboard.close();
     this.gdb.disconnect();
     this.rttClient.disconnect();
     this.telnetProxy.stop();

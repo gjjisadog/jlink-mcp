@@ -1,7 +1,7 @@
 import { test, describe, before, after } from "node:test";
 import assert from "node:assert/strict";
 import {
-  HilClient, ON_HIL_RUNNER, record, RTT_FIXTURE_HEX, sym, reg, hex, withTargetHalted, word32,
+  HilClient, ON_HIL_RUNNER, record, RTT_FIXTURE_ELF, RTT_FIXTURE_HEX, sym, reg, hex, withTargetHalted, word32,
 } from "./harness/mcp-client";
 
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
@@ -98,9 +98,11 @@ describe("S7 — crash injection and diagnosis", { skip }, () => {
   test("the exception stack frame names the faulting instruction", async () => {
     await bootFixture();
     await withTargetHalted(hil, () =>
-      hil.expectOk("write_memory", { address: hex(sym("test_crash_request")), value: "0x1" }));
+      hil.expectOk("write_memory", { address: hex(sym("test_crash_request")), value: "0x3" }));
     await sleep(1000);
 
+    await hil.expectOk("halt");
+    await hil.expectOk("gdb_load", { elfFile: RTT_FIXTURE_ELF });
     const out = await hil.expectOk("diagnose_crash");
     record("hil-diagnose-frame.txt", out);
     assert.match(out, /### Exception Stack Frame/);
@@ -110,6 +112,7 @@ describe("S7 — crash injection and diagnosis", { skip }, () => {
     const faultPc = parseInt(m![1], 16);
     assert.ok(faultPc > 0 && faultPc < 0x00100000,
       `stacked PC 0x${faultPc.toString(16)} is not a flash address`);
+    assert.match(out, /Source: Line \d+ of "[^"]*fixture\.c"/);
   });
 
   test("snapshot after a crash carries every section", async () => {

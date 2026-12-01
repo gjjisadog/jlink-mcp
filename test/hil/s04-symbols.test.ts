@@ -1,5 +1,6 @@
 import { test, describe, before, after } from "node:test";
 import assert from "node:assert/strict";
+import type { WatchDashboard } from "../../src/watch/dashboard";
 import {
   HilClient, ON_HIL_RUNNER, record, RTT_FIXTURE_HEX, RTT_FIXTURE_ELF,
   sym, hex, withTargetHalted, word32,
@@ -121,5 +122,30 @@ describe("S4 — debug symbols and backtraces", { skip }, () => {
     record("hil-info-line-main.txt", out);
     assert.match(out, /fixture\.c/,
       `expected the fixture's source file in the resolution:\n${out}`);
+  });
+
+  test("the watch dashboard samples the running fixture while retaining its halted PC", async () => {
+    await hil.expectOk("halt");
+    await hil.expectOk("gdb_load", { elfFile: RTT_FIXTURE_ELF });
+    const opened = await hil.expectOk("open_watch_dashboard");
+    const url = new URL(opened.split("\n")[0]);
+    const read = async () => {
+      const response = await fetch(url.origin + "/sample?var=test_counter", {
+        headers: { authorization: "Bearer " + url.hash.slice(1) },
+      });
+      assert.equal(response.status, 200);
+      return await response.json() as Awaited<ReturnType<WatchDashboard["sample"]>>;
+    };
+    const halted = await read();
+    assert.match(halted.registers?.PC ?? "", /^0x[0-9a-f]+$/i);
+    await hil.expectOk("resume");
+    const first = await read();
+    await sleep(350);
+    const next = await read();
+    assert.equal(next.gdb.targetState, "running");
+    assert.equal(next.registerTime, halted.registerTime);
+    assert.match(first.values[0].value ?? "", /^\d+$/);
+    assert.match(next.values[0].value ?? "", /^\d+$/);
+    assert.notEqual(first.values[0].value, next.values[0].value);
   });
 });

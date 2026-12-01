@@ -13,7 +13,7 @@ import { JLinkBackend } from "../../src/probe/jlink";
  * started 2.2 s later, lost the probe, and ran its entire length with no GDB
  * server and no RTT, reporting nothing wrong.
  */
-function fakeServer(script: Array<{ out?: string; exit?: number }>) {
+function fakeServer(script: Array<{ out?: string; stderrChunk?: string; exit?: number }>) {
   const proc: any = new EventEmitter();
   proc.stdout = new EventEmitter();
   proc.stderr = new EventEmitter();
@@ -22,19 +22,25 @@ function fakeServer(script: Array<{ out?: string; exit?: number }>) {
   setTimeout(() => {
     for (const step of script) {
       if (step.out) proc.stdout.emit("data", Buffer.from(step.out + "\n"));
-      if (step.exit !== undefined) proc.emit("exit", step.exit);
+      if (step.stderrChunk) proc.stderr.emit("data", Buffer.from(step.stderrChunk));
+      if (step.exit !== undefined) {
+        proc.emit("exit", step.exit);
+        proc.stdout.emit("end");
+        proc.stderr.emit("end");
+        proc.emit("close", step.exit);
+      }
     }
   }, 10);
   return proc;
 }
 
-function backendWith(scripts: Array<Array<{ out?: string; exit?: number }>>) {
-  const spawned: string[] = [];
+function backendWith(scripts: Array<Parameters<typeof fakeServer>[0]>, rtosPlugin?: string) {
+  const spawned: string[][] = [];
   const procs = new Map<string, any>();
   const pm: any = {
-    spawn: (name: string) => {
+    spawn: (name: string, _binary: string, args: string[]) => {
       const proc = fakeServer(scripts[Math.min(spawned.length, scripts.length - 1)]);
-      spawned.push(name);
+      spawned.push(args);
       procs.set(name, { process: proc });
       return { process: proc };
     },
@@ -42,7 +48,7 @@ function backendWith(scripts: Array<Array<{ out?: string; exit?: number }>>) {
     kill: (name: string) => { procs.delete(name); return true; },
     killAll: () => {},
   };
-  return { backend: new JLinkBackend({ device: "NRF52840_XXAA" }, pm), spawned };
+  return { backend: new JLinkBackend({ device: "NRF52840_XXAA", rtosPlugin }, pm), spawned };
 }
 
 describe("GDB server startup", () => {
@@ -69,6 +75,37 @@ describe("GDB server startup", () => {
     const r = await backend.startGDBServer();
     assert.equal(r.success, true, r.message);
     assert.equal(spawned.length, 1, "no retry needed");
+    assert.deepEqual(spawned[0].slice(-2), ["-nogui", "-strict"]);
+  });
+
+  test("passes the selected RTOS library to SEGGER as one argument", async () => {
+    const plugin = "/J-Link Tools/GDBServer/RTOSPlugin_FreeRTOS.dylib";
+    const { backend, spawned } = backendWith([[{ out: "Waiting for GDB connection..." }]], plugin);
+    const result = await backend.startGDBServer();
+    assert.equal(result.success, true, result.message);
+    assert.deepEqual(spawned[0].slice(-2), ["-rtos", plugin]);
+  });
+
+  test("returns a device selection error without retrying strict-mode exit", async () => {
+    const { backend, spawned } = backendWith([[{ exit: 250 }]]);
+    const r = await backend.startGDBServer();
+    assert.equal(r.success, false);
+    assert.match(r.message, /NRF52840_XXAA.*JLINK_INSTALL_DIR/);
+    assert.equal(spawned.length, 1);
+  });
+
+  test("preserves the vendor's device lookup error and does not retry it", async () => {
+    const diagnostic = "Failed to get index for device name 'GD32H779XW'";
+    const { backend, spawned } = backendWith([[
+      { stderrChunk: "Failed to get index for " },
+      { stderrChunk: "device name 'GD32H779XW'" },
+      { exit: 255 },
+    ]]);
+    const r = await backend.startGDBServer();
+    assert.equal(r.success, false);
+    assert.ok(r.message.includes(diagnostic));
+    assert.ok(backend.getGDBServerOutput().some((line) => line.includes(diagnostic)));
+    assert.equal(spawned.length, 1);
   });
 
   test("does not report success for a server that died on startup", async () => {
