@@ -70,9 +70,12 @@
                   mkdir -p $out/lib/jlink-mcp
                   cp -r out $out/lib/jlink-mcp/
                   cp package.json $out/lib/jlink-mcp/
+                  mkdir -p $out/lib/jlink-mcp/scripts
+                  cp scripts/jlink-native-unlock.py $out/lib/jlink-mcp/scripts/
 
                   mkdir -p $out/bin
                   makeWrapper ${lib.getExe pkgs.nodejs} $out/bin/jlink-mcp \
+                    --prefix PATH : ${lib.makeBinPath [ pkgs.python3 ]} \
                     --add-flags "$out/lib/jlink-mcp/out/mcp/standalone.js"
 
                   runHook postInstall

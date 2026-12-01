@@ -7,6 +7,7 @@ import * as path from "path";
 import * as fs from "fs";
 import * as os from "os";
 import * as crypto from "crypto";
+import { detectedProtection, nativeAccess, permanentProtection, provisionerUnlock, unlockMethod } from "./unlock";
 
 /** One entry from J-Link's internal device list. */
 export interface SupportedDevice {
@@ -15,6 +16,7 @@ export interface SupportedDevice {
   core: string;
   /** Total flash across all areas, in bytes. */
   flashSize: number;
+  flashBase?: number;
   ramSize: number;
 }
 
@@ -146,38 +148,38 @@ export class JLinkBackend extends ProbeBackend {
   private async execRaw(
     commands: string[],
     speedOverride?: number,
-    opts: { autoconnect?: boolean } = {}
+    opts: { autoconnect?: boolean; serial?: string; unlock?: boolean } = {}
   ): Promise<CommandResult> {
     const speed = speedOverride ?? this.config.speed;
-    const args = [
-      "-device", this.config.device,
-      "-if", this.config.interface,
-      "-speed", String(speed),
-      // Autoconnect is right for anything that touches the target and wrong
-      // for anything that does not. Exporting the DLL's internal device list
-      // needs no target at all, but inherited this flag — so on a board whose
-      // debug port was unreachable, search_devices took 23 seconds to answer
-      // a question about a static list. Long enough that a caller may decide
-      // the tool is broken and go back to guessing part numbers, which is the
-      // behaviour it exists to replace.
-      ...(opts.autoconnect === false ? [] : ["-autoconnect", "1"]),
-      "-NoGui", "1",
-    ];
-    if (this.config.serialNumber) {
-      args.push("-SelectEmuBySN", this.config.serialNumber);
+    const args = ["-NoGui", "1"];
+    if (opts.autoconnect === false) {
+      // Exporting the catalog needs no target or configured chip name.
+      args.push("-AutoConnect", "0");
+    } else {
+      args.push(
+        "-device", this.config.device,
+        "-if", this.config.interface,
+        "-speed", String(speed),
+        "-AutoConnect", opts.unlock ? "0" : "1",
+      );
+      const serial = opts.serial ?? this.config.serialNumber;
+      if (serial) args.push("-SelectEmuBySN", serial);
+      if (opts.unlock) args.push("-ExitOnError", "1");
     }
+    const timeoutMs = opts.unlock ? 120000 : opts.autoconnect === false ? 10000 : 30000;
 
     log(`[J-Link] ${commands.join("; ")}${speedOverride ? ` (speed=${speed})` : ""}`);
 
     return new Promise<CommandResult>((resolve) => {
-      const proc = spawn(this.jlinkExe, args, { stdio: ["pipe", "pipe", "pipe"] });
+      const proc = spawn(this.jlinkExe, args, { stdio: ["pipe", "pipe", "pipe"], windowsHide: true });
       let stdout = "", stderr = "";
+      let timedOut = false;
 
       proc.stdout?.on("data", (d: Buffer) => { stdout += d.toString(); });
       proc.stderr?.on("data", (d: Buffer) => { stderr += d.toString(); });
 
-      proc.stdin?.write(commands.concat(["exit"]).join("\n") + "\n");
-      proc.stdin?.end();
+      proc.stdin?.on("error", () => { /* the process reports startup failure */ });
+      proc.stdin?.end(commands.concat(["exit"]).join("\n") + "\n");
 
       proc.on("error", (err) => {
         clearTimeout(timer);
@@ -185,8 +187,12 @@ export class JLinkBackend extends ProbeBackend {
         this.setState(ProbeState.DISCONNECTED);
         resolve({ success: false, rawOutput: stdout, output: stdout, error: `Failed to spawn JLinkExe: ${err.message}`, errorCode: ProbeErrorCode.PROBE_NOT_FOUND });
       });
-      proc.on("exit", (code) => {
+      proc.on("close", (code) => {
         clearTimeout(timer);
+        if (timedOut) {
+          resolve({ success: false, rawOutput: stdout, output: stripBoilerplate(stdout), error: `J-Link timed out after ${timeoutMs / 1000}s`, errorCode: ProbeErrorCode.TIMEOUT });
+          return;
+        }
         logRaw("jlink", commands.join("; "), stdout);
         if (code !== 0) logError(`J-Link exited with code ${code}`);
         const result: CommandResult = { success: code === 0, rawOutput: stdout, output: stripBoilerplate(stdout), error: stderr || undefined };
@@ -196,8 +202,16 @@ export class JLinkBackend extends ProbeBackend {
         // `exit`), so we must also flip `success` when we detect a
         // structural failure — otherwise recovery logic that keys off
         // `result.success` would incorrectly treat this as fine.
-        const raw = stdout.toLowerCase();
-        if (raw.includes("inittarget() returned error") || raw.includes("could not connect") || raw.includes("cannot connect")) {
+        const raw = (stdout + "\n" + stderr).toLowerCase();
+        if (permanentProtection.test(raw)) {
+          result.success = false;
+          result.errorCode = ProbeErrorCode.RECOVERY_DISABLED;
+          result.error = "SEGGER reports permanent protection or disabled mass erase.";
+        } else if (detectedProtection.test(raw) && !opts.unlock) {
+          result.success = false;
+          result.errorCode = ProbeErrorCode.TARGET_LOCKED;
+          result.error = "TARGET_LOCKED: SEGGER detected device protection. Use unlock_support to check recovery options.";
+        } else if (raw.includes("inittarget() returned error") || raw.includes("could not connect") || raw.includes("cannot connect")) {
           result.success = false;
           result.errorCode = ProbeErrorCode.TARGET_UNREACHABLE;
           result.lastSuccessfulStage = "probe_connected";
@@ -210,14 +224,10 @@ export class JLinkBackend extends ProbeBackend {
         resolve(result);
       });
 
-      // Cleared on both exit and error. Left pending, this timer keeps the
-      // event loop alive for a further 30s after every single J-Link
-      // command, delaying process shutdown and holding the closure (and
-      // the dead child handle) live for that whole window.
       const timer = setTimeout(() => {
-        proc.kill("SIGTERM");
-        resolve({ success: false, rawOutput: stdout, output: stripBoilerplate(stdout), error: "J-Link timed out after 30s", errorCode: ProbeErrorCode.TIMEOUT });
-      }, 30000);
+        timedOut = true;
+        proc.kill("SIGKILL"); // Keep the probe lock until the child has actually exited.
+      }, timeoutMs);
     });
   }
 
@@ -242,6 +252,7 @@ export class JLinkBackend extends ProbeBackend {
     for (const speed of speeds) {
       log(`[J-Link] Recovery: trying connect under reset at ${speed} kHz`);
       const result = await this.execRaw(["r", "halt", "sleep 200", "regs"], speed);
+      if (result.errorCode === ProbeErrorCode.TARGET_LOCKED || result.errorCode === ProbeErrorCode.RECOVERY_DISABLED) break;
       if (result.success) {
         log(`[J-Link] Recovery succeeded at ${speed} kHz`);
         if (speed !== this.config.speed) {
@@ -265,6 +276,7 @@ export class JLinkBackend extends ProbeBackend {
   async preflight(): Promise<CommandResult | null> {
     const result = await this.execRaw([`mem 0xE000EDF0, 4`]);
     if (!result.success) {
+      if (result.errorCode === ProbeErrorCode.TARGET_LOCKED || result.errorCode === ProbeErrorCode.RECOVERY_DISABLED) return result;
       return {
         success: false,
         rawOutput: result.rawOutput,
@@ -651,6 +663,81 @@ export class JLinkBackend extends ProbeBackend {
     const addr = baseAddress !== undefined ? ` 0x${baseAddress.toString(16)}` : "";
     return this.withPreflight("flash", () => this.execRaw(["r", "halt", `loadfile ${filePath}${addr}`, "r", "go"]));
   }
+  /** Caller has obtained per-operation consent and serialized target selection. */
+  async programWithUnlock(image?: { filePath: string; baseAddress?: number }): Promise<{ success: boolean; text: string }> {
+    const device = this.config.device;
+    const method = unlockMethod(device);
+    if (!method) return { success: false, text: `No supported recovery method for ${device}.` };
+    const catalog = await this.listSupportedDevices();
+    const flashBase = catalog.find(d => d.name.toLowerCase() === device.toLowerCase())?.flashBase;
+    if (flashBase === undefined) return { success: false, text: `No flash bank is available to verify recovery for ${device}.` };
+    return this.acquireLock(async () => {
+      const config = { ...this.config };
+      let recoveryStarted = false;
+      try {
+        if (!config.installDir) {
+          const dir = (process.env.PATH || "").split(path.delimiter).find(d => d && fs.existsSync(path.join(d, this.jlinkExe)));
+          if (!dir) throw new Error("Set JLINK_INSTALL_DIR to the SEGGER installation for device recovery.");
+          config.installDir = path.dirname(fs.realpathSync(path.join(dir, this.jlinkExe)));
+        } else {
+          config.installDir = path.resolve(config.installDir);
+        }
+        if (image) {
+          const file = image.filePath;
+          if (/["\r\n\0]/.test(file) || !/\.(hex|elf|bin)$/i.test(file)) throw new Error("Expected a .hex, .elf or .bin firmware path.");
+          await fs.promises.access(file, fs.constants.R_OK);
+          const stat = await fs.promises.stat(file);
+          if (!stat.isFile() || !stat.size) throw new Error("Firmware must be a readable, nonempty file.");
+          if (/\.bin$/i.test(file) && image.baseAddress === undefined) throw new Error("Supply baseAddress for a raw .bin image.");
+        }
+        let serial = config.serialNumber;
+        if (!serial) {
+          const scan = await this.listDevices();
+          const usb = Array.from(scan.rawOutput.matchAll(/J-Link\[\d+\]:\s*Connection:\s*USB,\s*Serial number:\s*(\d+)/gi));
+          if (usb.length !== 1) throw new Error("Select the USB probe with set_serial_number before recovery.");
+          serial = usb[0][1];
+        }
+        if (!/^\d+$/.test(serial) || Number(serial) <= 0 || Number(serial) > 0xffffffff) throw new Error("Recovery requires a numeric USB probe serial number.");
+        // A locked LM3S may expose no debug port to diagnose. The standalone
+        // Commander operation is explicitly destructive, even on a healthy
+        // part. Automatic flashing always requires positive protection evidence.
+        const access = await nativeAccess(config, serial, false, flashBase);
+        const explicitCommander = !image && method.family === "LM3Sxxx" && access === "unreachable";
+        if (access === "unreachable" && !explicitCommander) throw new Error("Cannot attach to the target. Protection was not confirmed.");
+        if (explicitCommander || access === "locked") {
+          recoveryStarted = true;
+          if (method.tool === "DevPro") {
+            await provisionerUnlock(config, serial, method.family);
+          } else if (method.tool === "Commander") {
+            const command = "unlock " + method.family + (method.family === "LM3Sxxx" ? " 1" : "");
+            const r = await this.execRaw([command], undefined, { unlock: true, serial });
+            if (!r.success || /\b(?:failed|error|timeout|unknown command)\b|press enter to start unlock/i.test(r.rawOutput)) {
+              throw new Error(r.error || r.output || "Commander recovery failed.");
+            }
+          } else if (await nativeAccess(config, serial, true, flashBase) !== "unlocked") {
+            throw new Error("SEGGER did not confirm an erasing recovery.");
+          }
+          if (await nativeAccess(config, serial, false, flashBase) !== "accessible") {
+            throw new Error("Could not read the target after recovery. Check whether the device requires a power cycle.");
+          }
+        }
+        const note = recoveryStarted ? `Recovered ${device} via ${method.tool} and verified debug access.` :
+          `${device} is accessible. No unlock was needed.`;
+        if (!image) return { success: true, text: note };
+
+        const address = image.baseAddress === undefined ? "" : ` 0x${image.baseAddress.toString(16)}`;
+        const r = await this.execRaw(["ExitOnError 1", "r", "halt", `loadfile "${path.resolve(image.filePath)}"${address}`, "r", "go"], undefined, { serial });
+        const download = r.rawOutput.split(/Downloading file \[[^\r\n]*?\]\.\.\./i)[1];
+        if (!r.success || !download || !/^\s*O\.K\.\s*$/im.test(download) || /\b(?:failed|error)\b/i.test(download)) {
+          return { success: false, text: note + " Flash failed. " + (r.error || r.output || "Download was not confirmed.") };
+        }
+        return { success: true, text: `${note} Flashed ${image.filePath}.` };
+      } catch (error) {
+        const detail = error instanceof Error ? error.message : String(error);
+        return { success: false, text: (recoveryStarted ? "Recovery could not be verified. Flash may already be erased. " : "") + detail };
+      }
+    });
+  }
   async erase(): Promise<CommandResult> {
     return this.withPreflight("erase", () => this.execRaw(["erase"]));
   }
@@ -865,6 +952,32 @@ export class JLinkBackend extends ProbeBackend {
     this.config.device = device;
   }
 
+  async checkDevice(device: string): Promise<string | undefined> {
+    if (!device || /^unspecified$/i.test(device)) {
+      return "Set a target device name from search_devices.";
+    }
+    const install = this.checkInstallation();
+    if (!install.ok) return [install.detail, install.suggestedAction].join(" ");
+
+    const devices = await this.listSupportedDevices();
+    if (devices.length === 0) {
+      return `Could not read the device list from ${this.jlinkExe}. Set JLINK_INSTALL_DIR to a J-Link installation that supports your target and restart the MCP server.`;
+    }
+    const name = device.toLowerCase();
+    if (devices.some((entry) => entry.name.toLowerCase() === name)) return;
+
+    const family = name.match(/^[a-z]+\d+(?:[a-z]+\d+)*/)?.[0];
+    const alternatives = family ? devices
+      .filter((entry) => entry.name.toLowerCase().startsWith(family))
+      .slice(0, 16)
+      .map((entry) => entry.name) : [];
+    const suggestion = alternatives.length
+      ? ` Match the full part number on the chip. Listed candidates: ${alternatives.join(", ")}.`
+      : " If your part is missing, use a compatible J-Link installation.";
+    return `Device ${JSON.stringify(device)} is not in the device list from ${this.jlinkExe}. ` +
+      `Check the exact part number with search_devices and verify JLINK_INSTALL_DIR.${suggestion}`;
+  }
+
   getSerialNumber(): string | undefined {
     return this.config.serialNumber;
   }
@@ -999,7 +1112,7 @@ export class JLinkBackend extends ProbeBackend {
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), "jlink-devlist-"));
     const file = path.join(dir, "devices.txt");
     try {
-      await this.acquireLock(() => this.execRaw([`ExpDevList ${file}`], undefined, { autoconnect: false }));
+      await this.acquireLock(() => this.execRaw([`ExpDevList "${file}"`], undefined, { autoconnect: false }));
       if (!fs.existsSync(file)) return [];
       this.deviceCatalog = JLinkBackend.parseDeviceList(fs.readFileSync(file, "utf8"));
       this.writeCachedCatalog(this.deviceCatalog);
@@ -1017,7 +1130,7 @@ export class JLinkBackend extends ProbeBackend {
       const st = resolved ? fs.statSync(resolved) : null;
       const key = `${resolved}:${st?.size ?? 0}:${st?.mtimeMs ?? 0}`;
       const hash = crypto.createHash("sha256").update(key).digest("hex").slice(0, 16);
-      return path.join(os.tmpdir(), `jlink-mcp-devices-${hash}.json`);
+      return path.join(os.tmpdir(), `jlink-mcp-devices-v2-${hash}.json`);
     } catch {
       return null;
     }
@@ -1075,7 +1188,8 @@ export class JLinkBackend extends ProbeBackend {
       const ramSize = nums[nums.length - 1];
       let flashSize = 0;
       for (let i = 1; i < nums.length - 2; i += 2) flashSize += nums[i];
-      out.push({ manufacturer: m[1], name: m[2], core: m[3], flashSize, ramSize });
+      const flashBase = nums.length >= 4 && nums[1] > 0 ? nums[0] : undefined;
+      out.push({ manufacturer: m[1], name: m[2], core: m[3], flashSize, flashBase, ramSize });
     }
     return out;
   }

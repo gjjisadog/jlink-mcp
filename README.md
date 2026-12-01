@@ -217,7 +217,7 @@ note  SVD — not loaded, so peripheral reads stay raw hex. Set SVD_PATH to a CM
 You do not need your device's exact part number up front. `search_devices`
 searches all 9800 that J-Link supports, by part number, manufacturer, or core.
 
-## Tools (50)
+## Tools (52)
 
 ### Workflow Tools (start here)
 
@@ -272,8 +272,22 @@ as `svdFile`. Vendors publish one per part.
 
 | Tool | Description |
 |------|-------------|
-| `flash` | Flash .hex/.bin/.elf firmware to device |
+| `flash` | Flash .hex/.bin/.elf firmware. On J-Link, `allowMassErase: true` authorizes one recovery before downloading if protection is detected. |
 | `erase` | Erase entire flash |
+| `unlock_support` | Look up the recovery method for an exact J-Link `device` or the current selection, without attaching to the target. |
+| `unlock_target` | Recover the selected target and verify access. Requires `confirmMassErase: true`. |
+
+Recovery can erase firmware and calibration data and restore factory option bytes. Consent applies to one call. Select the exact chip with `set_device`. If several USB probes are present, select one with `set_serial_number`. Automatic flashing requires a readable firmware file and positive evidence of protection. Supply a hexadecimal `baseAddress` for a raw binary.
+
+| SEGGER recovery method | Target families |
+|------|-------------|
+| Commander | Stellaris LM3S, Kinetis MK parts, EFM32G, LPC5460x |
+| Device Provisioner over SWD | STM32 C0, F0–F4, F72–F77, G0x0/G0x1, G4, H743/745/747/750/753/755/757, H7A3/B3, L0/L1/L4/L5, classic WB and WL parts |
+| Native connection-time erase offer | GD32F1xx/F2xx/F3xx/F403, AT32F403A/F407, nRF52840, and STM32U5 when SEGGER offers password-free recovery |
+
+Both recovery tools use Python 3 (`python` on Windows, `python3` elsewhere) and the shared library in the SEGGER installation. The helper uses the Python standard library. DevPro also needs the matching SEGGER `.pex` script. The process checks the probe serial, then verifies CPUID and access to the first flash bank after recovery. Some devices require a physical power cycle. The standalone LM3S unlock can perform a mass erase even when its disabled debug port prevents diagnosis. Automatic flashing stops in that situation.
+
+Normal Commander and GDB sessions use the host's SEGGER settings. A previously saved “always unlock” selection can independently erase a chip on connect. For interactive and production setups on the same host, check the saved setting in J-Link Configurator. [SEGGER unlock dialog settings](https://kb.segger.com/UM08001#Reset_unlock_message_box)
 
 ### Breakpoints
 
@@ -448,7 +462,7 @@ src/
 │   ├── blackmagic.ts   # Black Magic Probe implementation
 │   └── factory.ts      # Probe creation from config
 ├── mcp/
-│   ├── server.ts       # MCP server (50 tools, 4 resources, 4 prompts)
+│   ├── server.ts       # MCP server (52 tools, 4 resources, 4 prompts)
 │   └── standalone.ts   # Standalone entry (stdio transport)
 ├── rtt/
 │   └── rtt-client.ts   # RTT client with ANSI stripping + Zephyr log parsing

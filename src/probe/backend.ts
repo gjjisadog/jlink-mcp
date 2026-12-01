@@ -21,6 +21,8 @@ export enum ProbeState {
 export enum ProbeErrorCode {
   PROBE_NOT_FOUND = "PROBE_NOT_FOUND",
   TARGET_UNREACHABLE = "TARGET_UNREACHABLE",
+  TARGET_LOCKED = "TARGET_LOCKED",
+  RECOVERY_DISABLED = "RECOVERY_DISABLED",
   ATTACH_FAILED = "ATTACH_FAILED",
   ATTACH_UNDER_RESET_FAILED = "ATTACH_UNDER_RESET_FAILED",
   STATE_DESYNC = "STATE_DESYNC",
@@ -229,6 +231,7 @@ export abstract class ProbeBackend {
       if (!skipPreflight && this.isDeviceConfigured()) {
         const check = await this.preflight();
         if (check) {
+          if (check.errorCode === ProbeErrorCode.TARGET_LOCKED || check.errorCode === ProbeErrorCode.RECOVERY_DISABLED) return check;
           // Try recovery once
           const recovered = await this.recover();
           if (!recovered) {

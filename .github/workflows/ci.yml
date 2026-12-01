@@ -31,6 +31,9 @@ jobs:
       - name: Unit tests
         run: npm test
 
+      - name: Check native unlock consent and verification
+        run: python3 -I -B test/unit/native_unlock_test.py
+
   nix-build:
     name: Nix flake build
     runs-on: ubuntu-latest

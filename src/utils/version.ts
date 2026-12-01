@@ -15,7 +15,7 @@ import * as path from "path";
  * node_modules/jlink-mcp/, and extension/ inside a VSIX. All three have
  * package.json above out/, at varying depths once bundled.
  */
-export function packageVersion(): string {
+function packageInfo(): { root: string; version: string } | undefined {
   let dir = __dirname;
   for (let i = 0; i < 6; i++) {
     const candidate = path.join(dir, "package.json");
@@ -24,14 +24,20 @@ export function packageVersion(): string {
         const pkg = JSON.parse(fs.readFileSync(candidate, "utf8"));
         // Only ours — a stray package.json in a parent directory is somebody
         // else's, and reporting their version would be worse than unknown.
-        if (pkg.name === "jlink-mcp" && typeof pkg.version === "string") return pkg.version;
+        if (pkg.name === "jlink-mcp" && typeof pkg.version === "string") return { root: dir, version: pkg.version };
       }
     } catch { /* keep walking */ }
     const up = path.dirname(dir);
     if (up === dir) break;
     dir = up;
   }
-  // Say so rather than inventing a plausible number. A wrong version is
-  // worse than an admitted unknown, because it looks like it was checked.
-  return "unknown";
+  return undefined;
+}
+
+export function packageVersion(): string {
+  return packageInfo()?.version ?? "unknown";
+}
+
+export function packageRoot(): string | undefined {
+  return packageInfo()?.root;
 }

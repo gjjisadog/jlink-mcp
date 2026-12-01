@@ -30,6 +30,8 @@ try {
     Copy-Item (Join-Path $work "node\$runtimeName\node.exe") (Join-Path $stage 'runtime\node.exe')
     Copy-Item (Join-Path $work "node\$runtimeName\LICENSE") (Join-Path $stage 'runtime\LICENSE')
     Copy-Item $bundle (Join-Path $stage 'app\standalone.js')
+    New-Item -ItemType Directory -Path (Join-Path $stage 'app\scripts') | Out-Null
+    Copy-Item (Join-Path $root 'scripts\jlink-native-unlock.py') (Join-Path $stage 'app\scripts')
     $metadata = @{ name = 'jlink-mcp'; version = $version; private = $true } | ConvertTo-Json
     [IO.File]::WriteAllText((Join-Path $stage 'app\package.json'), $metadata, (New-Object Text.UTF8Encoding($false)))
     Copy-Item (Join-Path $root 'LICENSE') $stage

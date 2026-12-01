@@ -4,6 +4,7 @@ import { z } from "zod";
 import { ProbeBackend, parseLittleEndian32 } from "../probe/backend";
 import { packageVersion } from "../utils/version";
 import { createProbeBackend, JLinkBackend, ProbeFactoryConfig } from "../probe/factory";
+import { unlockMethod } from "../probe/unlock";
 import { GDBClient } from "../gdb/gdb-client";
 import { RTTClient, ParsedLogLine } from "../rtt/rtt-client";
 import { TelnetProxy } from "../telnet/telnet-proxy";
@@ -270,10 +271,10 @@ export class JLinkMcpServer {
       {
         device: z.string().describe("Target device name (e.g., 'nRF52840_XXAA', 'STM32F407VG')"),
       },
-      async ({ device }) => {
+      async ({ device }) => this.queueProgramming(async () => {
         probe.setDevice(device);
         return { content: [{ type: "text", text: `Device set to "${device}". You can now use all debugging tools.` }] };
-      }
+      })
     );
 
     this.server.tool(
@@ -282,13 +283,13 @@ export class JLinkMcpServer {
       {
         serialNumber: z.string().describe("Probe serial number from list_devices (e.g. '776287991'), or empty string to clear"),
       },
-      async ({ serialNumber }) => {
+      async ({ serialNumber }) => this.queueProgramming(async () => {
         const sn = serialNumber.trim();
         probe.setSerialNumber(sn || undefined);
         return { content: [{ type: "text", text: sn
           ? `Probe serial number set to "${sn}". Subsequent operations will target this probe.`
           : "Probe serial number cleared. Probe will auto-select if only one is connected." }] };
-      }
+      })
     );
 
     // ═══════════════════════════════════════════════════════════════
@@ -714,12 +715,40 @@ export class JLinkMcpServer {
     // FLASH
     // ═══════════════════════════════════════════════════════════════
 
+    this.server.tool("unlock_support", "Look up a configured or named target's recovery method without connecting to the target.",
+      { device: z.string().optional().describe("Exact J-Link device name (defaults to configured target)") },
+      async ({ device }) => {
+        const name = device?.trim() || probe.getDeviceName();
+        if (probe instanceof JLinkBackend && /^unspecified$/i.test(name)) {
+          return { content: [{ type: "text", text: "Supply an exact device name from search_devices. Recovery routes cover selected STM32, GD32, AT32, nRF52840, LM3S, Kinetis, EFM32G and LPC5460x parts." }] };
+        }
+        const method = probe instanceof JLinkBackend ? unlockMethod(name) : undefined;
+        const invalid = method && probe instanceof JLinkBackend ? await probe.checkDevice(name) : undefined;
+        const text = invalid || (method ? `${name}: ${method.tool} (${method.family}). Recovery may mass erase flash and reset option bytes.`
+          : `No supported recovery method for ${name} on ${probe.displayName}.`);
+        return { content: [{ type: "text", text }] };
+      });
+
+    this.server.tool("unlock_target", "Recover a J-Link target. The dedicated Commander unlock can erase even an accessible target. May erase all firmware, settings and option bytes. Obtain explicit user consent for this device.",
+      { confirmMassErase: z.literal(true).describe("User authorizes erasing this target for this call") },
+      async ({ confirmMassErase }) => {
+        if (confirmMassErase !== true) return { isError: true, content: [{ type: "text", text: "Mass erase consent is required." }] };
+        return this.runUnlock();
+      });
+
     this.server.tool("flash", "Flash firmware to the target device",
       {
         filePath: z.string().describe("Path to firmware file (.hex, .bin, .elf)"),
         baseAddress: z.string().optional().describe("Base address for .bin files (hex)"),
+        allowMassErase: z.boolean().optional().describe("With the user's explicit consent, recover a protected J-Link target once before flashing. May erase all data and reset option bytes. Default false."),
       },
-      async ({ filePath, baseAddress }) => {
+      async ({ filePath, baseAddress, allowMassErase }) => {
+        if (allowMassErase === true) {
+          if (baseAddress !== undefined && !/^(?:0x)?[0-9a-f]{1,8}$/i.test(baseAddress)) {
+            return { isError: true, content: [{ type: "text", text: "Expected a 32-bit hexadecimal baseAddress." }] };
+          }
+          return this.runUnlock({ filePath, baseAddress: baseAddress === undefined ? undefined : parseInt(baseAddress, 16) });
+        }
         const g = this.requireDevice(); if (g) return g;
         const addr = baseAddress ? parseInt(baseAddress, 16) : undefined;
         const result = await this.queueProgramming(() => this.withGdbSessionRestored("flashing", async () => {
@@ -1504,6 +1533,22 @@ export class JLinkMcpServer {
     return result;
   }
 
+  private async runUnlock(image?: { filePath: string; baseAddress?: number }) {
+    const probe = this.probe;
+    if (!(probe instanceof JLinkBackend)) return { isError: true, content: [{ type: "text" as const, text: "Unlock requires the J-Link backend." }] };
+    const device = probe.getDeviceName(), serial = probe.getSerialNumber();
+    const result = await this.queueProgramming(async () => {
+      if (probe.getDeviceName() !== device || probe.getSerialNumber() !== serial) {
+        return { success: false, text: "Target selection changed before recovery. Confirm the current target." };
+      }
+      const guard = await this.requireDevice();
+      if (guard) return { success: false, text: guard.content[0].text };
+      if (!unlockMethod(device)) return { success: false, text: `No supported recovery method for ${device}.` };
+      return this.withGdbSessionRestored(image ? "flashing" : "unlocking", () => probe.programWithUnlock(image));
+    });
+    return { isError: !result.success || undefined, content: [{ type: "text" as const, text: result.text }] };
+  }
+
   /**
    * Drop every breakpoint before a session ends.
    *
@@ -1764,7 +1809,7 @@ Then call **start_debug_session** to begin.
 - **rtt_read** / **rtt_search** - Device logs (${this.probe.supportsRTT() ? "supported" : "not supported by " + probeName})
 - **read_memory** / **read_registers** - Inspect device state
 - halt/resume/reset/step - CPU control
-- flash/erase - Firmware programming
+- flash/erase - Firmware programming. Use unlock_support to check device recovery. unlock_target requires consent for mass erase.
 
 ## ARM Cortex-M memory map:
 - 0x00000000: Vector table
