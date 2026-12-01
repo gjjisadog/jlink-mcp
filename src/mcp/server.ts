@@ -3,11 +3,11 @@ import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js"
 import { z } from "zod";
 import { ProbeBackend, parseLittleEndian32 } from "../probe/backend";
 import { packageVersion } from "../utils/version";
-import { createProbeBackend, ProbeFactoryConfig } from "../probe/factory";
+import { createProbeBackend, JLinkBackend, ProbeFactoryConfig } from "../probe/factory";
 import { GDBClient } from "../gdb/gdb-client";
 import { RTTClient, ParsedLogLine } from "../rtt/rtt-client";
 import { TelnetProxy } from "../telnet/telnet-proxy";
-import { SvdRegistry, decodeValue, formatDecoded } from "../svd";
+import { SvdRegistry, SvdRegister, decodeValue, formatDecoded } from "../svd";
 import { ProcessManager } from "../utils/process-manager";
 import { log } from "../utils/logger";
 
@@ -19,6 +19,7 @@ export class JLinkMcpServer {
   private rttClient: RTTClient;
   private telnetProxy: TelnetProxy;
   private svd: SvdRegistry;
+  private programmingQueue: Promise<unknown> = Promise.resolve();
 
   constructor(probeConfig?: ProbeFactoryConfig, rttPort?: number, telnetConfig?: { listenPort?: number; sourceHost?: string; sourcePort?: number }, gdbPath?: string, svdPath?: string) {
     this.processManager = new ProcessManager();
@@ -308,7 +309,7 @@ export class JLinkMcpServer {
           const gdbResult = await probe.startGDBServer();
           steps.push(gdbResult.success ? `GDB Server: started (${probe.displayName})` : `GDB Server: ${gdbResult.message}`);
           if (!gdbResult.success) return { content: [{ type: "text", text: steps.join("\n") }] };
-          await sleep(2000);
+          if (!(probe instanceof JLinkBackend)) await sleep(2000);
         } else {
           steps.push("GDB Server: already running");
         }
@@ -721,22 +722,22 @@ export class JLinkMcpServer {
       async ({ filePath, baseAddress }) => {
         const g = this.requireDevice(); if (g) return g;
         const addr = baseAddress ? parseInt(baseAddress, 16) : undefined;
-        const text = await this.withGdbSessionRestored("flashing", async () => {
+        const result = await this.queueProgramming(() => this.withGdbSessionRestored("flashing", async () => {
           const r = await probe.flash(filePath, addr);
           return { success: r.success, text: r.success ? `Flashed ${filePath}` : `Flash failed: ${JLinkMcpServer.resultText(r, "unknown error")}` };
-        });
-        return { content: [{ type: "text", text }] };
+        }));
+        return { isError: !result.success || undefined, content: [{ type: "text", text: result.text }] };
       }
     );
 
     this.server.tool("erase", "Erase target flash memory", {},
       async () => {
         const g = this.requireDevice(); if (g) return g;
-        const text = await this.withGdbSessionRestored("erasing", async () => {
+        const result = await this.queueProgramming(() => this.withGdbSessionRestored("erasing", async () => {
           const r = await probe.erase();
           return { success: r.success, text: r.success ? "Chip erased" : `Erase failed: ${JLinkMcpServer.resultText(r, "unknown error")}` };
-        });
-        return { content: [{ type: "text", text }] };
+        }));
+        return { isError: !result.success || undefined, content: [{ type: "text", text: result.text }] };
       }
     );
 
@@ -829,17 +830,7 @@ export class JLinkMcpServer {
         chosen = chosen.slice(0, MAX);
 
         const out: string[] = [`${p.name} @ 0x${p.baseAddress.toString(16).toUpperCase().padStart(8, "0")}`];
-        for (const reg of chosen) {
-          const r = await probe.readMemory(reg.address, 4);
-          const dump = probe.parseMemoryDump(r.rawOutput);
-          const bytes = dump.flatMap((d) => d.hex.split(/\s+/)).filter(Boolean);
-          if (bytes.length < 4) {
-            out.push(`${reg.name}: could not read — ${JLinkMcpServer.resultText(r, "no data")}`);
-            continue;
-          }
-          const value = parseLittleEndian32(bytes, 0);
-          out.push(formatDecoded(reg, value, decodeValue(reg, value)));
-        }
+        out.push(...await this.readPeripheralRegisters(chosen));
         if (truncated) out.push(`\n(showing first ${MAX} registers; pass \`registers\` to narrow)`);
         return { content: [{ type: "text", text: out.join("\n") }] };
       }
@@ -999,10 +990,9 @@ export class JLinkMcpServer {
         // Auto-start GDB server if not running
         if (!probe.isGDBServerRunning()) {
           const g = this.requireDevice(); if (g) return g;
-        await this.ensureGdbSession();
           const startResult = await probe.startGDBServer();
           if (!startResult.success) return { content: [{ type: "text", text: `Failed to start GDB server: ${startResult.message}` }] };
-          await sleep(2000); // Wait for server to bind port
+          if (!(probe instanceof JLinkBackend)) await sleep(2000); // Wait for server to bind port
         }
         const gdbPort = port ?? probe.getGDBServerStatus().gdbPort;
         const result = await this.gdb.connect(host ?? "localhost", gdbPort, elfFile);
@@ -1015,11 +1005,11 @@ export class JLinkMcpServer {
       "Send any GDB command and get the response. For execution commands (continue, step, next, finish, until), blocks until the target stops or times out. If the target doesn't stop, use gdb_wait to poll. Examples: 'bt' (backtrace), 'info threads', 'print myVar', 'break main', 'continue', 'next', 'step', 'finish', 'info registers', 'x/10xw 0x20000000'",
       {
         command: z.string().describe("GDB command to execute"),
-        timeout: z.number().optional().describe("Timeout in ms for run commands (default 15000)"),
+        timeout: z.number().optional().describe("Timeout in ms (default 15000 for run commands, 10000 otherwise)"),
       },
       async ({ command, timeout }) => {
         // Don't early-return if disconnected — gdb.command() will auto-reconnect
-        const result = await this.gdb.command(command, timeout ?? 15000);
+        const result = await this.gdb.command(command, timeout);
         let text = result.output;
         if (result.stopReason && result.stopReason !== "running") {
           text += `\n\nStopped: ${result.stopReason}`;
@@ -1052,23 +1042,25 @@ export class JLinkMcpServer {
         flash: z.boolean().optional().describe("Also flash the ELF to the target (default: false, symbols only)"),
       },
       async ({ elfFile, flash }) => {
-        const loadSymbols = await this.gdb.loadSymbols(elfFile);
+        const { symbols, flash: download } = flash
+          ? await this.queueProgramming(() => this.gdb.loadFirmware(elfFile))
+          : { symbols: await this.gdb.loadSymbols(elfFile), flash: undefined };
 
         // Announcing "Symbols loaded" for a load that did not happen is the
         // worst possible answer here: the caller stops trying, and every
         // later backtrace comes back anonymous for a reason it has been told
         // is already solved. Seen on hardware, reported as `Symbols loaded: `
         // with nothing after the colon.
-        if (!loadSymbols.success) {
-          return { content: [{ type: "text", text:
-            `Symbols NOT loaded: ${JLinkMcpServer.resultText(loadSymbols, "no reason reported")}` }] };
+        if (!symbols.success) {
+          return { isError: true, content: [{ type: "text", text:
+            `Symbols NOT loaded: ${JLinkMcpServer.resultText(symbols, "no reason reported")}` }] };
         }
 
-        if (!flash) {
-          return { content: [{ type: "text", text: `Symbols loaded: ${loadSymbols.output}\n\nBacktraces and variable inspection will now show source file:line info. Use flash=true to also program the target.` }] };
+        if (!download) {
+          return { content: [{ type: "text", text: `Symbols loaded: ${symbols.output}\n\nBacktraces and variable inspection will now show source file:line info. Use flash=true to also program the target.` }] };
         }
-        const loadFlash = await this.gdb.command("load", 60000);
-        return { content: [{ type: "text", text: `Symbols: ${loadSymbols.output}\nFlash: ${loadFlash.output}` }] };
+        const flashText = download.success ? `Flash: ${download.output}` : `Flash failed: ${JLinkMcpServer.resultText(download, "no reason reported")}`;
+        return { isError: !download.success || undefined, content: [{ type: "text", text: `Symbols: ${symbols.output}\n${flashText}` }] };
       }
     );
 
@@ -1462,6 +1454,56 @@ export class JLinkMcpServer {
     return fallback;
   }
 
+  private async readPeripheralRegisters(registers: SvdRegister[]): Promise<string[]> {
+    const probe = this.probe;
+    const output: string[] = [];
+    const canBatch = (reg: SvdRegister) => reg.size === 32 && reg.address % 4 === 0 &&
+      /^(read-only|read-write|read-writeOnce)$/i.test(reg.access ?? "") && !reg.hasReadAction;
+    const format = (reg: SvdRegister, bytes: string[], offset: number) => {
+      const value = parseLittleEndian32(bytes, offset);
+      return formatDecoded(reg, value, decodeValue(reg, value));
+    };
+
+    for (let start = 0; start < registers.length;) {
+      const first = registers[start];
+      let end = start + 1;
+      if (probe instanceof JLinkBackend && canBatch(first)) {
+        // Preserve read order and keep gaps, unselected addresses and side effects out of the transfer.
+        while (end < registers.length && canBatch(registers[end]) &&
+               registers[end].address === first.address + (end - start) * 4) end++;
+      }
+      if (end > start + 1) {
+        const length = (end - start) * 4;
+        const result = await probe.readMemory(first.address, length);
+        const bytes: string[] = [];
+        for (const line of probe.parseMemoryDump(result.rawOutput)) {
+          if (Number(line.address) !== first.address + bytes.length) break;
+          bytes.push(...line.hex.split(/\s+/));
+        }
+        if (result.success && bytes.length === length) {
+          for (let i = start; i < end; i++) output.push(format(registers[i], bytes, (i - start) * 4));
+          start = end;
+          continue;
+        }
+      }
+      // A failed block may include readable registers. Retry them individually.
+      for (const reg of registers.slice(start, end)) {
+        const result = await probe.readMemory(reg.address, 4);
+        const bytes = probe.parseMemoryDump(result.rawOutput).flatMap(({ hex }) => hex.split(/\s+/));
+        output.push(bytes.length >= 4 ? format(reg, bytes, 0)
+          : `${reg.name}: could not read — ${JLinkMcpServer.resultText(result, "no data")}`);
+      }
+      start = end;
+    }
+    return output;
+  }
+
+  private queueProgramming<T>(operation: () => Promise<T>): Promise<T> {
+    const result = this.programmingQueue.then(operation);
+    this.programmingQueue = result.then(() => undefined, () => undefined);
+    return result;
+  }
+
   /**
    * Drop every breakpoint before a session ends.
    *
@@ -1518,7 +1560,7 @@ export class JLinkMcpServer {
   private async withGdbSessionRestored(
     label: string,
     fn: () => Promise<{ success: boolean; text: string }>
-  ): Promise<string> {
+  ): Promise<{ success: boolean; text: string }> {
     const probe = this.probe;
     const hadServer = probe.isGDBServerRunning();
     const hadClient = this.gdb.isConnected();
@@ -1529,19 +1571,31 @@ export class JLinkMcpServer {
       notes.push(`Stopped the GDB session for ${label} (a probe serves one client at a time).`);
       if (hadClient) this.gdb.disconnect();
       if (hadRtt) { this.rttClient.disconnect(); probe.rttConnected = false; }
-      if (hadServer) probe.stopGDBServer();
-      await sleep(500);
+      if (hadServer && probe instanceof JLinkBackend) {
+        if (!await probe.stopGDBServerAndWait()) {
+          return { success: false, text: `Could not confirm J-Link GDB Server stopped before ${label}.` };
+        }
+      } else if (!(probe instanceof JLinkBackend)) {
+        if (hadServer) probe.stopGDBServer();
+        await sleep(500);
+      }
     }
 
-    const result = await fn();
+    const result = await fn().catch((err: unknown) => ({
+      success: false,
+      text: `Error while ${label}: ${err instanceof Error ? err.message : String(err)}`,
+    }));
 
-    if (!hadServer && !hadClient) return result.text;
+    if (!hadServer && !hadClient) return result;
 
     const restored: string[] = [];
     const failed: string[] = [];
     if (hadServer) {
       const r = await probe.startGDBServer();
-      if (r.success) { restored.push("GDB server"); await sleep(2000); }
+      if (r.success) {
+        restored.push("GDB server");
+        if (!(probe instanceof JLinkBackend)) await sleep(2000);
+      }
       else failed.push(`GDB server (${r.message})`);
     }
     if (hadClient && !failed.length) {
@@ -1581,7 +1635,7 @@ export class JLinkMcpServer {
     if (failed.length) {
       notes.push(`COULD NOT RESTORE: ${failed.join("; ")}. Reconnect with gdb_connect before debugging further.`);
     }
-    return [result.text, ...notes].join("\n");
+    return { ...result, text: [result.text, ...notes].join("\n") };
   }
 
   /**

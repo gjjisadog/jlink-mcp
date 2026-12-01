@@ -138,6 +138,16 @@ describe("a command that never came back", () => {
     assert.match(r.error ?? "", /did not answer/i);
   });
 
+  test("download progress without an MI result times out as failure", async () => {
+    const { GDBClient } = require("../../src/gdb/gdb-client");
+    const c = new GDBClient();
+    c.connected = true;
+    c.proc = { stdin: { write: () => c.handleOutput('+download,{section=".text"}\n') } };
+    const result = await c.command("load", 20);
+    assert.equal(result.success, false);
+    assert.match(result.error ?? "", /did not answer/);
+  });
+
   test("a command needing the target is refused before it can time out", async () => {
     // The guard runs first, so `bt` never reaches the timeout path at all —
     // it is turned away in microseconds with an actionable message instead of

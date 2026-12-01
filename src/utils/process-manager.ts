@@ -38,13 +38,13 @@ export class ProcessManager extends EventEmitter {
 
     proc.on("error", (err) => {
       logError(`Process "${name}" error`, err);
-      this.processes.delete(name);
+      if (this.processes.get(name) === managed) this.processes.delete(name);
       this.emit("processExit", name, null, err);
     });
 
     proc.on("exit", (code, signal) => {
       log(`Process "${name}" exited (code=${code}, signal=${signal})`);
-      this.processes.delete(name);
+      if (this.processes.get(name) === managed) this.processes.delete(name);
       this.emit("processExit", name, code, signal);
     });
 
@@ -58,13 +58,14 @@ export class ProcessManager extends EventEmitter {
       log(`Killing process "${name}" (pid=${existing.process.pid})`);
       existing.process.kill("SIGTERM");
       // Force kill after 3 seconds
-      setTimeout(() => {
+      const timeout = setTimeout(() => {
         try {
           existing.process.kill("SIGKILL");
         } catch {
           // already dead
         }
-      }, 3000);
+      }, 3000).unref();
+      existing.process.once("exit", () => clearTimeout(timeout));
       this.processes.delete(name);
       return true;
     }

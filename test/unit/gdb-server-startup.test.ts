@@ -46,6 +46,24 @@ function backendWith(scripts: Array<Array<{ out?: string; exit?: number }>>) {
 }
 
 describe("GDB server startup", () => {
+  test("waits for the stopped GDB process to release the probe", async () => {
+    const proc = new EventEmitter();
+    let stopped = false;
+    const pm = {
+      get: () => ({ process: proc }),
+      kill: () => { stopped = true; return true; },
+    };
+    const backend = new JLinkBackend({ device: "NRF52840_XXAA" }, pm as any);
+    let released = false;
+    const stopping = backend.stopGDBServerAndWait().then(result => { released = result; });
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(stopped, true);
+    assert.equal(released, false);
+    proc.emit("exit", 0);
+    await stopping;
+    assert.equal(released, true);
+  });
+
   test("succeeds once the server says it is waiting for a connection", async () => {
     const { backend, spawned } = backendWith([[{ out: "Waiting for GDB connection..." }]]);
     const r = await backend.startGDBServer();

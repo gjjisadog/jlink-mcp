@@ -7,11 +7,12 @@ import { JLinkMcpServer } from "../../src/mcp/server";
 import { GDBClient, GDBResponse } from "../../src/gdb/gdb-client";
 import { repoRoot } from "../helpers";
 import { parseSvd } from "../../src/svd/parser";
+import { setImmediate } from "node:timers/promises";
 
 const SVD = path.join(repoRoot(__dirname), "test", "fixtures", "nrf52840.svd.gz");
 const ok = (output = ""): GDBResponse => ({ success: true, output });
-function subject(svdPath?: string) {
-  const server = new JLinkMcpServer({ type: "jlink", jlink: { device: "Unspecified" } }, undefined, undefined, undefined, svdPath);
+function subject(svdPath?: string, device?: string) {
+  const server = new JLinkMcpServer({ type: "jlink", jlink: { device } }, undefined, undefined, undefined, svdPath);
   const internal = server as any;
   const call = (name: string, args = {}) => internal.server._registeredTools[name].handler(args, {});
   return { internal, call };
@@ -25,13 +26,16 @@ describe("describe_register works without hardware", () => {
     try {
       fs.writeFileSync(file, `<device><name>Test</name><size>16</size><access>read-only</access><resetValue>0</resetValue>
         <peripherals><peripheral><name>P</name><baseAddress>0x40000000</baseAddress><registers>
-        <register><name>R</name><addressOffset>0</addressOffset></register>
+        <register><name>R</name><addressOffset>0</addressOffset><readAction>clear</readAction></register>
         <cluster><name>C</name><addressOffset>4</addressOffset><access>write-only</access><resetValue>7</resetValue>
-        <register><name>X</name><addressOffset>0</addressOffset><size>8</size></register></cluster>
+        <register><name>X</name><addressOffset>0</addressOffset><size>8</size>
+        <fields><field><name>F</name><readAction>modify</readAction></field></fields></register></cluster>
         </registers></peripheral></peripherals></device>`);
       const [r, x] = parseSvd(file).peripherals[0].registers;
       assert.deepEqual([r.size, r.access, r.resetValue], [16, "read-only", 0]);
       assert.deepEqual([x.size, x.access, x.resetValue, x.address], [8, "write-only", 7, 0x40000004]);
+      assert.equal(r.hasReadAction, true);
+      assert.equal(x.hasReadAction, true);
     } finally { fs.rmSync(dir, { recursive: true, force: true }); }
   });
   test("returns register address, access and field enums from real SVD", async () => {
@@ -157,7 +161,7 @@ describe("get_config includes debugging context without accessing the target", (
   test("tracks symbol loading, source paths and last-known execution state", async () => {
     const { internal, call } = subject(SVD);
     const commands: string[] = [];
-    internal.gdb.command = async (cmd: string) => { commands.push(cmd); return ok("Symbols loaded"); };
+    internal.gdb.commandUnqueued = async (cmd: string) => { commands.push(cmd); return ok("Symbols loaded"); };
     internal.gdb.isConnected = () => true;
     internal.gdb.lastConnectParams = { host: "localhost", port: 2331 };
     await internal.gdb.loadSymbols('C:\\Project Files\\firmware.elf');
@@ -173,11 +177,105 @@ describe("get_config includes debugging context without accessing the target", (
   });
   test("a failed ELF load does not replace the known path", async () => {
     const { internal, call } = subject();
-    internal.gdb.command = async () => ({ success: false, output: "", error: "File not found" });
+    internal.gdb.commandUnqueued = async () => ({ success: false, output: "", error: "File not found" });
     await internal.gdb.loadSymbols("missing.elf");
     const result = body(await call("get_config"));
     assert.equal(result.gdb.elfFile, null);
     assert.equal(result.gdb.targetState, "unknown");
     assert.equal(result.svdPath, null);
+  });
+});
+
+describe("J-Link programming", () => {
+  test("waits for probe release and restores GDB before a queued erase", async () => {
+    const { internal, call } = subject(undefined, "NRF52840_XXAA");
+    const events: string[] = [];
+    let running = true;
+    internal.probe.isGDBServerRunning = () => running;
+    let release!: () => void;
+    const released = new Promise<void>(resolve => { release = resolve; });
+    internal.probe.stopGDBServerAndWait = async () => {
+      events.push("stop");
+      running = false;
+      await released;
+      return true;
+    };
+    internal.probe.startGDBServer = async () => { events.push("ready"); running = true; return { success: true }; };
+    internal.probe.flash = async () => { events.push("flash"); throw new Error("file could not be read"); };
+    internal.probe.erase = async () => { events.push("erase"); return { success: true }; };
+    const flash = call("flash", { filePath: "firmware.hex" });
+    const erase = call("erase");
+    await setImmediate();
+    assert.deepEqual(events, ["stop"]);
+    release();
+    const result = await flash;
+    assert.equal(result.isError, true);
+    assert.match(result.content[0].text, /file could not be read[\s\S]*Restored: GDB server/);
+    assert.equal((await erase).isError, undefined);
+    assert.deepEqual(events, ["stop", "flash", "ready", "stop", "erase", "ready"]);
+  });
+
+  test("reports ELF download failure and keeps file/load consecutive in the GDB queue", async () => {
+    const { internal, call } = subject();
+    const commands: Array<[string, number?]> = [];
+    let finishFile!: () => void;
+    const fileLoaded = new Promise<void>(resolve => { finishFile = resolve; });
+    internal.gdb.commandUnqueued = async (cmd: string, timeout?: number) => {
+      commands.push([cmd, timeout]);
+      if (cmd === 'file "one.elf"') await fileLoaded;
+      return cmd === "load" ? { success: false, output: "Loading section .text", error: "Download timed out" } : ok();
+    };
+    const flash = call("gdb_load", { elfFile: "one.elf", flash: true });
+    await setImmediate();
+    const symbols = internal.gdb.loadSymbols("two.elf");
+    finishFile();
+    const result = await flash;
+    await symbols;
+    assert.deepEqual(commands, [['file "one.elf"', 10000], ["load", 60000], ['file "two.elf"', 10000]]);
+    assert.equal(result.isError, true);
+    assert.match(result.content[0].text, /Flash failed: Download timed out/);
+  });
+});
+
+describe("batched J-Link peripheral reads", () => {
+  const base = 0x40000000;
+  function setup(registers: Array<{ name: string; offset: number; size?: number; hasReadAction?: boolean }>) {
+    const { internal, call } = subject(undefined, "NRF52840_XXAA");
+    internal.svd.unavailableReason = () => undefined;
+    internal.svd.findPeripheral = () => ({ name: "P", baseAddress: base, registers: registers.map(reg => ({
+      access: "read-only", size: 32, fields: [], ...reg, address: base + reg.offset,
+    })) });
+    const reads: number[][] = [];
+    internal.probe.readMemory = async (address: number, length: number) => {
+      reads.push([address - base, length]);
+      const value = (address - base).toString(16).padStart(2, "0");
+      const line = `${address.toString(16)} = ${value} 00 00 00`;
+      const next = `${(address + 4).toString(16)} = AB 00 00 00`;
+      return { success: true, rawOutput: length === 8 ? `${line}\n${next}` : line };
+    };
+    return { internal, call, reads };
+  }
+
+  test("combines consecutive words without spanning a read action, different widths or a gap", async () => {
+    const { call, reads } = setup([
+      { name: "A", offset: 0 }, { name: "B", offset: 4 }, { name: "C", offset: 8, hasReadAction: true },
+      { name: "D", offset: 12 }, { name: "E", offset: 16, size: 16 }, { name: "F", offset: 24 },
+      { name: "G", offset: 32 },
+    ]);
+    const result = await call("read_peripheral", { peripheral: "P" });
+    assert.deepEqual(reads, [[0, 8], [8, 4], [12, 4], [16, 4], [24, 4], [32, 4]]);
+    assert.match(result.content[0].text, /A @ 0x40000000 = 0x00000000[\s\S]*B @ 0x40000004 = 0x000000AB/);
+  });
+
+  test("falls back to individual reads when a block reply omits an address", async () => {
+    const { internal, call, reads } = setup([{ name: "A", offset: 0 }, { name: "B", offset: 4 }]);
+    const readMemory = internal.probe.readMemory;
+    internal.probe.readMemory = async (address: number, length: number) => {
+      const result = await readMemory(address, length);
+      return length === 8 ? { ...result, rawOutput: result.rawOutput.replace("40000004", "40000008") } : result;
+    };
+    const result = await call("read_peripheral", { peripheral: "P" });
+    assert.deepEqual(reads, [[0, 8], [0, 4], [4, 4]]);
+    assert.match(result.content[0].text, /B @ 0x40000004 = 0x00000004/);
   });
 });

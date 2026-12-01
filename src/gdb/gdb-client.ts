@@ -26,6 +26,7 @@ export class GDBClient {
   private proc: ChildProcess | null = null;
   private gdbPath: string;
   private connected = false;
+  private connecting: Promise<GDBResponse> | null = null;
   private outputBuffer = "";
   /**
    * The command currently awaiting its MI result record.
@@ -189,22 +190,23 @@ export class GDBClient {
     if (this.connected && this.proc) {
       return { success: true, output: "GDB already connected" };
     }
+    if (this.connecting) return this.connecting;
 
     const args = ["--interpreter=mi2", "--quiet", "--nx"];
     if (elfFile) args.push(elfFile);
 
     log(`[GDB] Starting: ${this.gdbPath} ${args.join(" ")}`);
 
-    return new Promise((resolve) => {
-      this.proc = spawn(this.gdbPath, args, {
+    const connecting = new Promise<GDBResponse>((resolve) => {
+      const proc = this.proc = spawn(this.gdbPath, args, {
         stdio: ["pipe", "pipe", "pipe"],
       });
 
       this.outputBuffer = "";
       this.stopEvent = null;
 
-      this.proc.stdout?.on("data", (data: Buffer) => {
-        this.handleOutput(data.toString());
+      proc.stdout?.on("data", (data: Buffer) => {
+        if (this.proc === proc) this.handleOutput(data.toString());
       });
 
       this.proc.stderr?.on("data", (data: Buffer) => {
@@ -212,36 +214,41 @@ export class GDBClient {
         log(`[GDB stderr] ${text.trim()}`);
       });
 
-      this.proc.on("error", (err) => {
+      proc.on("error", (err) => {
         logError("GDB process error", err);
-        this.connected = false;
+        if (this.proc === proc) this.connected = false;
         resolve({ success: false, output: "", error: `Failed to start GDB: ${err.message}. Is ${this.gdbPath} installed?` });
       });
 
-      this.proc.on("exit", (code) => {
+      proc.on("exit", (code) => {
         log(`[GDB] Process exited with code ${code}`);
+        if (this.proc !== proc) return;
         this.connected = false;
         this.proc = null;
+        this.pending?.resolve("");
+        this.pending = null;
       });
 
       // Wait for GDB to be ready, then connect to remote target
       const waitForReady = () => {
         const checkInterval = setInterval(() => {
-          if (this.outputBuffer.includes("(gdb)")) {
+          if (this.proc === proc && this.outputBuffer.includes("(gdb)")) {
             clearInterval(checkInterval);
             this.outputBuffer = "";
             // Now send the connect command
             this.sendCommand(`target remote ${host}:${port}`, 15000).then(async (connectResult) => {
               if (connectResult.includes("Remote debugging") || connectResult.includes("connected") || connectResult.includes("stopped")) {
-                this.connected = true;
-                this.lastConnectParams = { host, port, elfFile };
-                this.symbolFile = elfFile ?? null;
                 // Asynchronous MI lets GDB accept commands while the target
                 // runs, and lets `interrupt` actually stop it. Without this,
                 // querying a running target blocks until our timeout and the
                 // caller gets an empty response — which reads as a healthy
                 // but silent target rather than as a state mismatch.
+                if (this.proc !== proc) return resolve({ success: false, output: "", error: "GDB disconnected while connecting" });
                 await this.sendCommand("set mi-async on", 5000).catch(() => "");
+                if (this.proc !== proc) return resolve({ success: false, output: "", error: "GDB disconnected while connecting" });
+                this.connected = true;
+                this.lastConnectParams = { host, port, elfFile };
+                this.symbolFile = elfFile ?? null;
                 resolve({ success: true, output: `Connected to GDB server at ${host}:${port}\n${this.cleanMI(connectResult)}` });
               } else {
                 resolve({ success: false, output: this.cleanMI(connectResult), error: "Failed to connect to GDB server" });
@@ -260,6 +267,12 @@ export class GDBClient {
       };
       waitForReady();
     });
+    this.connecting = connecting;
+    try {
+      return await connecting;
+    } finally {
+      if (this.connecting === connecting) this.connecting = null;
+    }
   }
 
   /**
@@ -269,18 +282,19 @@ export class GDBClient {
    * this will wait up to `timeout` ms for the target to stop.
    * If the target doesn't stop in time, returns with a "target running" message.
    */
-  async command(cmd: string, timeout: number = 15000): Promise<GDBResponse> {
+  async command(cmd: string, timeout?: number): Promise<GDBResponse> {
+    return this.enqueue(() => this.commandUnqueued(cmd, timeout));
+  }
+
+  private enqueue<T>(operation: () => Promise<T>): Promise<T> {
     // Queue rather than run concurrently. Settled either way so one failure
     // does not poison every later command.
-    const run = this.queue.then(
-      () => this.commandUnqueued(cmd, timeout),
-      () => this.commandUnqueued(cmd, timeout)
-    );
+    const run = this.queue.then(operation);
     this.queue = run.then(() => undefined, () => undefined);
     return run;
   }
 
-  private async commandUnqueued(cmd: string, timeout: number): Promise<GDBResponse> {
+  private async commandUnqueued(cmd: string, timeout?: number): Promise<GDBResponse> {
     // Auto-reconnect if connection dropped
     if ((!this.proc || !this.connected) && this.lastConnectParams) {
       log("[GDB] Connection lost, attempting auto-reconnect...");
@@ -337,7 +351,7 @@ export class GDBClient {
     // natively is deferred to a follow-up (it interacts with the
     // response-detection state machine and needs care).
     this.stopEvent = null;
-    const rawOutput = await this.sendCommand(cmd, isRunCommand ? timeout : 10000, isRunCommand);
+    const rawOutput = await this.sendCommand(cmd, timeout ?? (isRunCommand ? 15000 : 10000), isRunCommand);
     logRaw("gdb", cmd, rawOutput);
     const output = this.cleanMI(rawOutput);
 
@@ -443,7 +457,19 @@ export class GDBClient {
 
   /** Load an ELF file for symbol-aware debugging */
   async loadSymbols(elfPath: string): Promise<GDBResponse> {
-    const result = await this.command(`file ${JSON.stringify(elfPath)}`);
+    return this.enqueue(() => this.loadSymbolsUnqueued(elfPath));
+  }
+
+  async loadFirmware(elfPath: string): Promise<{ symbols: GDBResponse; flash?: GDBResponse }> {
+    return this.enqueue(async () => {
+      const symbols = await this.loadSymbolsUnqueued(elfPath);
+      if (!symbols.success) return { symbols };
+      return { symbols, flash: await this.commandUnqueued("load", 60000) };
+    });
+  }
+
+  private async loadSymbolsUnqueued(elfPath: string): Promise<GDBResponse> {
+    const result = await this.commandUnqueued(`file ${JSON.stringify(elfPath)}`, 10000);
     if (result.success) {
       this.symbolFile = elfPath;
       if (this.lastConnectParams) this.lastConnectParams.elfFile = elfPath;
@@ -543,17 +569,22 @@ export class GDBClient {
 
   /** Disconnect and kill GDB process */
   disconnect(): void {
-    if (this.proc) {
+    this.connecting = null;
+    const proc = this.proc;
+    if (proc) {
       try {
-        this.proc.stdin?.write("quit\n");
+        proc.stdin?.write("quit\n");
       } catch { /* ignore */ }
       setTimeout(() => {
-        try { this.proc?.kill("SIGTERM"); } catch { /* ignore */ }
-      }, 1000);
+        if (proc.exitCode === null && proc.signalCode === null) {
+          try { proc.kill("SIGTERM"); } catch { /* ignore */ }
+        }
+      }, 1000).unref();
       this.proc = null;
     }
     this.connected = false;
     this.outputBuffer = "";
+    this.pending?.resolve("");
     this.pending = null;
     this.stopEvent = null;
     this.targetRunning = false;
@@ -582,7 +613,7 @@ export class GDBClient {
     // Resolve only on THIS command's result record, identified by the token
     // we prefixed it with. Anything else in the buffer — startup banners,
     // stray prompts, async notifications — is not an answer to our question.
-    if (!p.sawResult && new RegExp(`^${p.token}\\^(done|error|running|exit|connected)`, "m").test(this.outputBuffer)) {
+    if (!p.sawResult && new RegExp(`^${p.token}\\^(done|error|running|exit|connected)(?:,[^\\r\\n]*)?\\r?\\n`, "m").test(this.outputBuffer)) {
       p.sawResult = true;
       const running = new RegExp(`^${p.token}\\^running`, "m").test(this.outputBuffer);
       // A run command's `^running` means "started", not "finished". Keep
@@ -654,7 +685,21 @@ export class GDBClient {
 
       const token = ++this.tokenCounter;
       this.outputBuffer = "";
-      this.pending = { token, resolve, waitForStop, sawResult: false };
+      const timer = setTimeout(() => {
+        if (this.pending?.token !== token) return;
+        const { sawResult } = this.pending;
+        const partial = this.outputBuffer;
+        this.pending = null;
+        this.outputBuffer = "";
+        if (partial.trim()) this.history.push(this.cleanMI(partial));
+        // Only a run command with a completed ^running record can use a
+        // partial response. Download progress does not confirm completion.
+        resolve(sawResult ? partial : "");
+      }, timeout);
+      this.pending = { token, resolve: (response) => {
+        clearTimeout(timer);
+        resolve(response);
+      }, waitForStop, sawResult: false };
 
       // Record in history
       this.history.push(`> ${cmd}`);
@@ -668,20 +713,6 @@ export class GDBClient {
       const sep = cmd.startsWith("-") ? "" : " ";
       log(`[GDB] > ${token}${sep}${cmd}`);
       this.proc.stdin.write(`${token}${sep}${cmd}\n`);
-
-      // Timeout
-      setTimeout(() => {
-        if (this.pending?.token === token) {
-          this.pending = null;
-          const partial = this.outputBuffer;
-          this.outputBuffer = "";
-          // Record partial output in history
-          if (partial.trim()) {
-            this.history.push(this.cleanMI(partial));
-          }
-          resolve(partial); // Return what we have, don't reject
-        }
-      }, timeout);
     });
   }
 

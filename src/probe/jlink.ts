@@ -1,4 +1,5 @@
 import { spawn } from "child_process";
+import { once } from "events";
 import { ProbeBackend, ProbeState, ProbeErrorCode, CommandResult, GDBServerInfo, parseLittleEndian32 } from "./backend";
 import { ProcessManager } from "../utils/process-manager";
 import { log, logError, logRaw } from "../utils/logger";
@@ -832,6 +833,15 @@ export class JLinkBackend extends ProbeBackend {
     this.rttConnected = false;
     if (killed) this.setState(ProbeState.PROBE_CONNECTED);
     return { success: true, message: killed ? "GDB Server stopped" : "GDB Server was not running" };
+  }
+
+  async stopGDBServerAndWait(): Promise<boolean> {
+    const proc = this.processManager.get(GDB_SERVER_PROCESS)?.process;
+    if (!proc) return true;
+    // ProcessManager gives SIGTERM three seconds before escalating to SIGKILL.
+    const exited = once(proc, "exit", { signal: AbortSignal.timeout(4000) });
+    this.stopGDBServer();
+    return exited.then(() => true, () => false);
   }
 
   isGDBServerRunning(): boolean { return !!this.processManager.get(GDB_SERVER_PROCESS); }

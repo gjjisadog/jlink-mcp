@@ -6,6 +6,7 @@ import { FakeGdbBridge } from "../helpers";
 
 function makeBackend(bridge?: FakeGdbBridge) {
   const backend = new JLinkBackend({ device: "NRF52840_XXAA" }, new ProcessManager());
+  (backend as any).execRaw = async () => ({ success: true, rawOutput: "", output: "" });
   if (bridge) backend.setGdbBridge(bridge);
   return backend;
 }
@@ -194,14 +195,14 @@ describe("GDB routing — when the bridge is unavailable", () => {
     const bridge = new FakeGdbBridge();
     const backend = makeBackend();
     backend.setGdbBridge(undefined);
-    await backend.halt().catch(() => { /* JLinkExe absent in CI — expected */ });
+    await backend.halt();
     assert.deepEqual(bridge.sent, []);
   });
 
   test("a disconnected bridge is not used", async () => {
     const bridge = new FakeGdbBridge({}, false);
     const backend = makeBackend(bridge);
-    await backend.halt().catch(() => { /* JLinkExe absent in CI — expected */ });
+    await backend.halt();
     assert.deepEqual(bridge.sent, [], "must not route through a dead GDB session");
   });
 });
@@ -218,7 +219,7 @@ describe("GDB routing — JLINK_MCP_GDB_ROUTING opt-out", () => {
       process.env.JLINK_MCP_GDB_ROUTING = value;
       const bridge = new FakeGdbBridge();
       const backend = makeBackend(bridge);
-      await backend.halt().catch(() => { /* JLinkExe absent in CI — expected */ });
+      await backend.halt();
       assert.deepEqual(bridge.sent, []);
     });
   }

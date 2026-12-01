@@ -46,6 +46,7 @@ export interface SvdRegister {
   address: number;
   size: number;
   access?: string;
+  hasReadAction?: boolean;
   resetValue?: number;
   fields: SvdField[];
 }
@@ -231,6 +232,7 @@ function collectRegisters(container: RawNode, base: number, prefix: string, inhe
           description: childText(node, "description"),
           address: base + inst.offset,
           ...registerProperties(node, inherited),
+          hasReadAction: !!child(node, "readaction") || !!child(node, "fields")?.children.some((field) => child(field, "readaction")),
           fields: parseFields(node),
         });
       }
