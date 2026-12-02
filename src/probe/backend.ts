@@ -561,6 +561,14 @@ export abstract class ProbeBackend {
     return results;
   }
 
+  protected static readonly debugStateRegisters: readonly [address: number, value: number, name: string][] = [
+    // Cortex-M4 has up to six code comparators and two literal comparators.
+    ...Array.from({ length: 8 }, (_, i): [number, number, string] => [0xe0002008 + i * 4, 0, `FP_COMP${i}`]),
+    ...Array.from({ length: 4 }, (_, i): [number, number, string] => [0xe0001028 + i * 0x10, 0, `DWT_FUNCTION${i}`]),
+    [0xe0002000, 0x2, "FP_CTRL"], // KEY=1, ENABLE=0
+    [0xe000edfc, 0, "DEMCR"], // Disable vector catches.
+  ];
+
   /**
    * Disarm the Cortex-M debug hardware so the target is left bootable.
    *
@@ -579,41 +587,14 @@ export abstract class ProbeBackend {
    * prevent the caller from disconnecting.
    */
   async disarmDebugState(): Promise<{ ok: boolean; detail: string }> {
-    // Halt first. Every write below goes through the debug channel, and a
-    // synchronous remote refuses commands outright while the target runs —
-    // so on a running target this whole routine was rejected, write by write,
-    // and reported "debug hardware disarmed" anyway:
-    //
-    //   [GDB] > (refused, target running) set {unsigned int}0xe0002008 = 0x0
-    //   [GDB] > (refused, target running) set {unsigned int}0xe000200c = 0x0
-    //   ... every comparator, then FP_CTRL and DEMCR
-    //
-    // Teardown is exactly when the target is running, so that was the normal
-    // case, not an edge one: the "leave the target bootable" guarantee had
-    // never actually held over a live session.
-    await this.halt();
-
-    // FP_COMP0..7. Cortex-M4's FPB has up to six code comparators plus two
-    // literal ones, and the register file is contiguous — stopping at six
-    // leaves the last two armed. Writing past the implemented set is harmless.
-    const fpComparators = Array.from({ length: 8 }, (_, i) => 0xe0002008 + i * 4);
-
-    // DWT_FUNCTION0..3 at 0xE0001028 + 0x10*n. A DWT watchpoint traps exactly
-    // like a breakpoint and survives a reset exactly as durably, so clearing
-    // only the FPB leaves half the problem in place.
-    const dwtFunctions = Array.from({ length: 4 }, (_, i) => 0xe0001028 + i * 0x10);
-
-    const writes: [number, number, string][] = [
-      ...fpComparators.map((a, i) => [a, 0x00000000, `FP_COMP${i}`] as [number, number, string]),
-      ...dwtFunctions.map((a, i) => [a, 0x00000000, `DWT_FUNCTION${i}`] as [number, number, string]),
-      // KEY=1, ENABLE=0. The key bit is required for any write to take.
-      [0xe0002000, 0x00000002, "FP_CTRL"],
-      // Clears every vector-catch enable, which can trap just as durably.
-      [0xe000edfc, 0x00000000, "DEMCR"],
-    ];
+    const halted = await this.halt();
+    if (!halted.success) {
+      const reason = halted.error || halted.output;
+      return { ok: false, detail: `could not halt the target${reason ? `: ${reason}` : ""}` };
+    }
 
     const failed: string[] = [];
-    for (const [addr, value, name] of writes) {
+    for (const [addr, value, name] of ProbeBackend.debugStateRegisters) {
       try {
         const r = await this.writeMemory(addr, value);
         if (!r.success) failed.push(name);

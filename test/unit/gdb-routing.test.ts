@@ -69,9 +69,22 @@ describe("GDB routing — command mapping", () => {
     assert.deepEqual(bridge.sent, ["break *0x44"]);
   });
 
-  test("clearBreakpoints deletes GDB breakpoints", async () => {
+  test("clearBreakpoints halts before deleting GDB and server breakpoints", async () => {
+    const command = bridge.command.bind(bridge);
+    bridge.command = async cmd => {
+      assert.equal(bridge.interruptCount, 1);
+      return command(cmd);
+    };
     await backend.clearBreakpoints();
-    assert.deepEqual(bridge.sent, ["delete breakpoints"]);
+    assert.deepEqual(bridge.sent, ["delete breakpoints", "monitor clrbp"]);
+  });
+
+  test("clearBreakpoints preserves an error from GDB deletion", async () => {
+    bridge.command = async cmd => {
+      assert.equal(cmd, "delete breakpoints");
+      return { success: false, output: "", error: "Cannot remove breakpoint 1" };
+    };
+    assert.equal((await backend.clearBreakpoints()).error, "Cannot remove breakpoint 1");
   });
 
   test("writeMemory writes a 32-bit word", async () => {
@@ -188,6 +201,37 @@ describe("J-Link register name canonicalization", () => {
 });
 
 describe("GDB routing — when the bridge is unavailable", () => {
+  test("Commander cleanup halts and disarms all registers in one attachment", async () => {
+    const backend = makeBackend();
+    const scripts: string[][] = [];
+    (backend as any).execRaw = async (commands: string[]) => {
+      scripts.push(commands);
+      return { success: true, rawOutput: "", output: "" };
+    };
+    await backend.clearBreakpoints();
+    await backend.disarmDebugState();
+    assert.deepEqual(scripts, [[
+      "ExitOnError 1", "halt",
+      ...Array.from({ length: 8 }, (_, i) => `w4 0x${(0xe0002008 + i * 4).toString(16)}, 0x0`),
+      ...Array.from({ length: 4 }, (_, i) => `w4 0x${(0xe0001028 + i * 0x10).toString(16)}, 0x0`),
+      "w4 0xe0002000, 0x2", "w4 0xe000edfc, 0x0",
+    ]]);
+  });
+
+  test("Commander cleanup does not compete with a running GDB server", async () => {
+    const backend = makeBackend();
+    backend.isGDBServerRunning = () => true;
+    (backend as any).execRaw = async () => assert.fail("must not start Commander");
+    assert.match((await backend.disarmDebugState()).detail, /in use by GDB/);
+  });
+
+  test("does not write Cortex-M debug registers on a known non-Cortex-M target", async () => {
+    const backend = new JLinkBackend({ device: "Cortex-A9" }, new ProcessManager());
+    (backend as any).deviceCatalog = [{ name: "Cortex-A9", core: "Cortex-A9" }];
+    (backend as any).execRaw = async () => assert.fail("must not write Cortex-M registers");
+    assert.match((await backend.disarmDebugState()).detail, /selected core: Cortex-A9/);
+  });
+
   test("no bridge means nothing is routed through GDB", async () => {
     // Without a GDB session there is no competing client, so the JLinkExe
     // path is correct. We assert only that the bridge was not consulted;

@@ -248,6 +248,13 @@ describe("disarmDebugState", () => {
     assert.equal(r.ok, false);
     assert.match(r.detail, /FP_COMP0/);
   });
+
+  test("does not write debug registers after a failed halt", async () => {
+    const b = new Recorder();
+    b.halt = async () => ({ success: false, rawOutput: "", output: "", error: "Target is running" });
+    assert.match((await b.disarmDebugState()).detail, /could not halt.*Target is running/);
+    assert.deepEqual(b.writes, []);
+  });
 });
 
 describe("readFaultRegisters — end to end from a memory transcript", () => {

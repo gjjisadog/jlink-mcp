@@ -137,6 +137,28 @@ describe("hardware watchpoints and task snapshots", () => {
   });
 });
 
+describe("clear_breakpoints", () => {
+  test("reports failed debugger deletion even when hardware cleanup succeeds", async () => {
+    const { internal, call } = subject(undefined, "NRF52840_XXAA");
+    internal.probe.clearBreakpoints = async () => ({ ...ok(), success: false, error: "Cannot remove breakpoint 1" });
+    internal.probe.disarmDebugState = async () => ({ ok: true, detail: "debug hardware disarmed" });
+    const result = await call("clear_breakpoints");
+    assert.equal(result.isError, true);
+    assert.match(result.content[0].text, /cleanup incomplete.*Cannot remove breakpoint 1/);
+  });
+
+  test("reports hardware cleanup failures and gives the resume instruction after a successful retry", async () => {
+    const { internal, call } = subject(undefined, "NRF52840_XXAA");
+    internal.probe.clearBreakpoints = async () => ok();
+    internal.probe.disarmDebugState = async () => ({ ok: false, detail: "could not disarm FP_COMP0" });
+    const result = await call("clear_breakpoints");
+    assert.equal(result.isError, true);
+    assert.match(result.content[0].text, /could not disarm FP_COMP0/);
+    internal.probe.disarmDebugState = async () => ({ ok: true, detail: "debug hardware disarmed" });
+    assert.match((await call("clear_breakpoints")).content[0].text, /Breakpoints cleared.*Use resume/);
+  });
+});
+
 describe("J-Link target selection", () => {
   test("rejects an unknown device and keeps the previous selection", async () => {
     const { call } = subject();

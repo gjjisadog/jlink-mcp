@@ -759,10 +759,36 @@ export class JLinkBackend extends ProbeBackend {
     return this.withPreflight("setBreakpoint", () => this.execRaw([`SetBP 0x${address.toString(16)}`]));
   }
   async clearBreakpoints(): Promise<CommandResult> {
-    // `delete` with no argument deletes every breakpoint and, unlike the
-    // interactive form, does not prompt for confirmation in MI.
-    if (this.useGdb()) return this.runViaGdb("delete breakpoints", 5000);
-    return this.withPreflight("clearBreakpoints", () => this.execRaw(["ClrBP"]));
+    if (!this.useGdb()) {
+      // Commander handles are local to the short-lived process that set them.
+      return { success: true, rawOutput: "", output: "No active GDB breakpoint list." };
+    }
+
+    const halted = await this.halt();
+    if (!halted.success) return halted;
+    const deleted = await this.runViaGdb("delete breakpoints", 5000);
+    if (!deleted.success) return deleted;
+    // Breakpoints placed via `monitor setbp` live in the server's own list.
+    return this.runViaGdb("monitor clrbp", 5000);
+  }
+
+  async disarmDebugState(): Promise<{ ok: boolean; detail: string }> {
+    const device = this.config.device.toLowerCase();
+    const core = this.deviceCatalog?.find(d => d.name.toLowerCase() === device)?.core;
+    if (core && !/^cortex-m/i.test(core)) {
+      return { ok: false, detail: `direct debug register cleanup is only supported on Cortex-M (selected core: ${core})` };
+    }
+    if (this.useGdb()) return super.disarmDebugState();
+    if (this.isGDBServerRunning() || this.gdbBridge?.isConnected()) {
+      return { ok: false, detail: "J-Link is in use by GDB. Connect with gdb_connect and enable GDB routing before retrying." };
+    }
+
+    const writes = JLinkBackend.debugStateRegisters.map(([addr, value]) => `w4 0x${addr.toString(16)}, 0x${value.toString(16)}`);
+    // Use one attachment so Commander cannot reinitialize the debug unit between writes.
+    const result = await this.acquireLock(() => this.execRaw(["ExitOnError 1", "halt", ...writes]));
+    return result.success
+      ? { ok: true, detail: "debug hardware disarmed" }
+      : { ok: false, detail: `Commander cleanup failed: ${result.error || result.output || result.rawOutput || "no reason reported"}` };
   }
 
   async executeRaw(commands: string[]): Promise<CommandResult> {

@@ -309,7 +309,7 @@ Normal Commander and GDB sessions use the host's SEGGER settings. A previously s
 |------|-------------|
 | `set_breakpoint` | Set breakpoint by `address` or function `symbol` (exactly one); symbols require a halted GDB session |
 | `set_watchpoint` | Create a hardware write watchpoint by variable `name` or hex `address`; address watches accept a `size` of 1, 2 or 4 bytes |
-| `clear_breakpoints` | Clear all breakpoints |
+| `clear_breakpoints` | Halt the target, clear debugger breakpoints, and disarm stale Cortex-M debug comparators and watchpoints. Call `resume` to continue execution. |
 
 Connect GDB, halt, and load the matching ELF for variable names. For example,
 call `set_watchpoint` with `{"name":"state.error"}`, then use `gdb_command` with

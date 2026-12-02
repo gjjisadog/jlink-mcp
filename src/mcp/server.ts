@@ -950,25 +950,15 @@ export class JLinkMcpServer {
     );
 
     this.server.tool("clear_breakpoints",
-      "Clear all breakpoints, including any left armed in the debug hardware by an earlier session",
+      "Halt the target and clear all breakpoints, including stale Cortex-M debug comparators and watchpoints. Use resume to continue afterward.",
       {},
       async () => {
         const g = await this.requireDevice(); if (g) return g;
         await this.ensureGdbSession();
-        // Clearing the debugger's own list is not enough. A comparator armed
-        // by a session that has since exited is invisible to `delete`, stays
-        // armed across reset and reflash, and traps whatever the current image
-        // happens to put at that address. Observed here: a comparator armed
-        // against one fixture's spin loop kept trapping a completely different
-        // firmware that reused the address.
-        //
-        // So "clear all breakpoints" clears the hardware too, which is what
-        // the name promises.
-        await probe.clearBreakpoints();
-        const disarm = await probe.disarmDebugState();
-        return { content: [{ type: "text", text: disarm.ok
-          ? "Breakpoints cleared (debug comparators disarmed)"
-          : `Breakpoints cleared, but ${disarm.detail}` }] };
+        const cleanup = await this.clearDebugState();
+        return { isError: !cleanup.ok || undefined, content: [{ type: "text", text: cleanup.ok
+          ? `${cleanup.detail}. Use resume to continue.`
+          : `Breakpoint cleanup incomplete. ${cleanup.detail}` }] };
       }
     );
 
@@ -983,11 +973,11 @@ export class JLinkMcpServer {
 
     this.server.tool("gdb_server_stop", `Stop ${probe.displayName} GDB server and disconnect RTT`, {},
       async () => {
-        const cleared = this.gdb.isConnected() ? await this.clearDebugState() : "";
+        const cleanup = this.gdb.isConnected() ? await this.clearDebugState() : undefined;
         this.rttClient.disconnect();
         probe.rttConnected = false;
         const r = probe.stopGDBServer();
-        return { content: [{ type: "text", text: `${r.message}${cleared}` }] };
+        return { content: [{ type: "text", text: cleanup ? `${r.message}. ${cleanup.detail}` : r.message }] };
       }
     );
 
@@ -1174,9 +1164,9 @@ export class JLinkMcpServer {
         // HardFault: observed on hardware as a board that ran fine until it
         // had once been debugged, then HardFaulted three instructions into
         // reset with CFSR clear and HFSR.DEBUGEVT set.
-        const cleared = this.gdb.isConnected() ? await this.clearDebugState() : "";
+        const cleanup = this.gdb.isConnected() ? await this.clearDebugState() : undefined;
         this.gdb.disconnect();
-        return { content: [{ type: "text", text: `GDB client disconnected${cleared}` }] };
+        return { content: [{ type: "text", text: cleanup ? `GDB client disconnected. ${cleanup.detail}` : "GDB client disconnected" }] };
       }
     );
 
@@ -1575,41 +1565,29 @@ export class JLinkMcpServer {
     return { isError: !result.success || undefined, content: [{ type: "text" as const, text: result.text }] };
   }
 
-  /**
-   * Drop every breakpoint before a session ends.
-   *
-   * Best-effort and never fatal: failing to tidy up must not stop the caller
-   * disconnecting. Returns a note to append to the tool's reply so the action
-   * is visible rather than silent.
-   */
-  private async clearDebugState(): Promise<string> {
-    const notes: string[] = [];
-
-    // `delete breakpoints` is a command like any other, and a synchronous
-    // remote will not read one while the target runs. Halting is not optional
-    // here — it is what makes the rest of this function do anything at all.
-    await this.probe.halt();
-
+  /** Clean both the debugger's list and comparators left armed by earlier sessions. */
+  private async clearDebugState(): Promise<{ ok: boolean; detail: string }> {
+    const failures: string[] = [];
     try {
+      if (this.probe.type !== "jlink") {
+        const halted = await this.probe.halt();
+        if (!halted.success) return { ok: false, detail: `Could not halt the target. ${JLinkMcpServer.resultText(halted, "No reason reported.")}` };
+      }
       const r = await this.probe.clearBreakpoints();
-      notes.push(r.success ? "breakpoints cleared" : "WARNING: could not clear breakpoints");
-    } catch {
-      notes.push("WARNING: could not clear breakpoints");
+      if (!r.success) failures.push(`Could not clear the debugger's breakpoints. ${JLinkMcpServer.resultText(r, "No reason reported.")}`);
+    } catch (err) {
+      failures.push(`Could not clear the debugger's breakpoints. ${err instanceof Error ? err.message : String(err)}`);
     }
 
-    // Zero the FPB comparators directly as well. Clearing breakpoints through
-    // the debugger only removes the ones it knows about — a session that died
-    // abruptly, or one whose breakpoints were set by other means, leaves
-    // comparators armed that no `delete` will reach. Those are what turn a
-    // healthy board into one that HardFaults three instructions into reset,
-    // and a probe-issued reset does not clear them.
     try {
       const d = await this.probe.disarmDebugState();
-      notes.push(d.ok ? "debug hardware disarmed" : `WARNING: ${d.detail}`);
-    } catch {
-      notes.push("WARNING: could not disarm debug hardware");
+      if (!d.ok) failures.push(`Could not disarm debug hardware. ${d.detail}`);
+    } catch (err) {
+      failures.push(`Could not disarm debug hardware. ${err instanceof Error ? err.message : String(err)}`);
     }
-    return ` (${notes.join("; ")})`;
+    return failures.length
+      ? { ok: false, detail: failures.join("\n") }
+      : { ok: true, detail: "Breakpoints cleared (debug comparators disarmed)" };
   }
 
   private async describeExceptionFrame(regs: Record<string, string>, cfsr?: number): Promise<string> {
