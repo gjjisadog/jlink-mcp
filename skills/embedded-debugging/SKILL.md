@@ -95,6 +95,7 @@ back to `set_device` exactly as written.
 
 ## The halt rule
 
+Disable the watchdog during debugging to prevent unexpected resets from skewing the results.
 
 The GDB server is synchronous. While the target runs, GDB refuses memory reads.
 With the J-Link GDB server stopped, use `read_memory` to sample RAM counters on
