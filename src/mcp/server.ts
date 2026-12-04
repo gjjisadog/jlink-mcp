@@ -621,20 +621,21 @@ export class JLinkMcpServer {
     // MEMORY
     // ═══════════════════════════════════════════════════════════════
 
-    this.server.tool("read_memory", "Read memory from the target. Returns clean hex dump.",
+    this.server.tool("read_memory",
+      "Read memory from the target as a hex dump. Direct J-Link reads attach without target initialization or reset retries. An active GDB session requires a halted target.",
       {
         address: z.string().describe("Hex address (e.g., '0x20000000')"),
         length: z.number().min(1).max(4096).describe("Bytes to read (max 4096)"),
       },
       async ({ address, length }) => {
         const g = await this.requireDevice(); if (g) return g;
-        await this.ensureGdbSession();
         const addr = parseInt(address, 16);
         if (isNaN(addr)) return { content: [{ type: "text", text: "Error: invalid hex address" }] };
+        if (!(probe instanceof JLinkBackend)) await this.ensureGdbSession();
         const r = await probe.readMemory(addr, length);
-        const dump = probe.parseMemoryDump(r.rawOutput);
+        const dump = r.success ? probe.parseMemoryDump(r.rawOutput) : [];
         if (dump.length > 0) return { content: [{ type: "text", text: dump.map((d) => `${d.address}: ${d.hex}  ${d.ascii}`).join("\n") }] };
-        return { content: [{ type: "text", text: JLinkMcpServer.resultText(r, "Could not read memory") }] };
+        return { isError: true, content: [{ type: "text", text: JLinkMcpServer.resultText(r, "Could not read memory") }] };
       }
     );
 

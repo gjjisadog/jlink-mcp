@@ -144,12 +144,13 @@ export class JLinkBackend extends ProbeBackend {
    *    the interpreter to bail before running the user's script. That
    *    breaks any target where the first attach attempt is unreliable
    *    (e.g. STM32L0 at 4 MHz SWD, MCU running from MSI). We classify
-   *    real failures below by parsing stdout instead.
+   *    real failures below by parsing stdout instead. Attach-only reads
+   *    inhibit those retries and must stop if a setup command fails.
    */
   private async execRaw(
     commands: string[],
     speedOverride?: number,
-    opts: { autoconnect?: boolean; serial?: string; unlock?: boolean } = {}
+    opts: { autoconnect?: boolean; serial?: string; unlock?: boolean; attachOnly?: boolean } = {}
   ): Promise<CommandResult> {
     const speed = speedOverride ?? this.config.speed;
     const args = ["-NoGui", "1"];
@@ -161,11 +162,15 @@ export class JLinkBackend extends ProbeBackend {
         "-device", this.config.device,
         "-if", this.config.interface,
         "-speed", String(speed),
-        "-AutoConnect", opts.unlock ? "0" : "1",
+        "-AutoConnect", opts.unlock || opts.attachOnly ? "0" : "1",
       );
       const serial = opts.serial ?? this.config.serialNumber;
       if (serial) args.push("-SelectEmuBySN", serial);
-      if (opts.unlock) args.push("-ExitOnError", "1");
+      if (opts.unlock || opts.attachOnly) args.push("-ExitOnError", "1");
+    }
+    if (opts.attachOnly) {
+      // Apply these before connect so J-Link skips target initialization and reset-based retries.
+      commands = ["exec ForceAttachTarget=1", "exec InhibitConnectRetries=1", "connect", ...commands];
     }
     const timeoutMs = opts.unlock ? 120000 : opts.autoconnect === false ? 10000 : 30000;
 
@@ -212,15 +217,17 @@ export class JLinkBackend extends ProbeBackend {
           result.success = false;
           result.errorCode = ProbeErrorCode.TARGET_LOCKED;
           result.error = "TARGET_LOCKED: SEGGER detected device protection. Use unlock_support to check recovery options.";
+        } else if (raw.includes("failed to open dll") || raw.includes("no j-link") || raw.includes("no emulators found") || raw.includes("cannot connect to the probe/programmer")) {
+          result.success = false;
+          result.errorCode = ProbeErrorCode.PROBE_NOT_FOUND;
+          result.suggestedAction = "No J-Link probe found. Check USB connection.";
         } else if (raw.includes("inittarget() returned error") || raw.includes("could not connect") || raw.includes("cannot connect")) {
           result.success = false;
           result.errorCode = ProbeErrorCode.TARGET_UNREACHABLE;
           result.lastSuccessfulStage = "probe_connected";
-          result.suggestedAction = "Target attach failed. Try: reset with halt, reduce speed, or power cycle.";
-        } else if (raw.includes("failed to open dll") || raw.includes("no j-link") || raw.includes("no emulators found")) {
-          result.success = false;
-          result.errorCode = ProbeErrorCode.PROBE_NOT_FOUND;
-          result.suggestedAction = "No J-Link probe found. Check USB connection.";
+          result.suggestedAction = opts.attachOnly
+            ? "Target attach without initialization failed. Check target power and wiring or reduce the debug speed."
+            : "Target attach failed. Try: reset with halt, reduce speed, or power cycle.";
         }
         resolve(result);
       });
@@ -293,8 +300,8 @@ export class JLinkBackend extends ProbeBackend {
   }
 
   // ── ProbeBackend implementation ──────────────────────────────────
-  // All target-touching methods go through withPreflight for
-  // automatic validation, locking, and recovery.
+  // Commander control operations generally use withPreflight for locking
+  // and recovery. Memory reads must preserve the running firmware's state.
   //
   // Routing note: when a GDB session is connected, the J-Link probe can
   // only serve one client. Spawning JLinkExe alongside a running
@@ -556,17 +563,20 @@ export class JLinkBackend extends ProbeBackend {
    * over-reading, and any caller counting bytes back got the wrong answer.
    *
    * It must be bare hex, NOT 0x-prefixed: `mem 0xe000edf0, 0x4` is rejected
-   * outright, which took out even the DHCSR preflight read and made every
-   * memory tool report "Target may be unreachable". Address takes 0x, length
-   * does not.
+   * outright. Address takes 0x, length does not.
    */
   async readMemory(address: number, length: number): Promise<CommandResult> {
     if (this.useGdb()) return this.readMemoryViaGdb(address, length);
-    // Skip preflight when reading DHCSR (that IS the preflight)
-    const isDHCSR = address === 0xE000EDF0;
     const cmd = `mem 0x${address.toString(16)}, ${length.toString(16)}`;
-    if (isDHCSR) return this.acquireLock(() => this.execRaw([cmd]));
-    return this.withPreflight("readMemory", () => this.execRaw([cmd]));
+    // The read itself tests reachability. Preflight can reset the target on failure.
+    return this.withPreflight("readMemory", () => {
+      if (this.useGdb()) return this.readMemoryViaGdb(address, length);
+      if (this.isGDBServerRunning() || this.gdbBridge?.isConnected()) {
+        return Promise.resolve({ success: false, rawOutput: "", output: "", errorCode: ProbeErrorCode.PROBE_BUSY,
+          error: "J-Link is in use by GDB. Use gdb_connect with GDB routing enabled and halt before reading memory." });
+      }
+      return this.execRaw([cmd], undefined, { attachOnly: true });
+    }, true);
   }
   async writeMemory(address: number, value: number): Promise<CommandResult> {
     if (this.useGdb()) {
@@ -811,6 +821,10 @@ export class JLinkBackend extends ProbeBackend {
   // ── GDB Server ───────────────────────────────────────────────────
 
   async startGDBServer(): Promise<{ success: boolean; message: string }> {
+    return this.acquireLock(() => this.startGDBServerLocked());
+  }
+
+  private async startGDBServerLocked(): Promise<{ success: boolean; message: string }> {
     if (this.processManager.get(GDB_SERVER_PROCESS)) {
       return { success: true, message: "GDB Server is already running" };
     }

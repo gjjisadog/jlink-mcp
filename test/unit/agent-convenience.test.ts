@@ -21,6 +21,33 @@ function subject(svdPath?: string, device?: string) {
 }
 const body = (result: any) => JSON.parse(result.content[0].text);
 
+describe("read_memory with J-Link GDB", () => {
+  const args = { address: "0x20000000", length: 4 };
+
+  test("does not implicitly attach GDB or spawn a competing Commander", async () => {
+    const { internal, call } = subject(undefined, "NRF52840_XXAA");
+    internal.probe.isGDBServerRunning = () => true;
+    internal.gdb.connect = () => assert.fail("read must not attach GDB");
+    internal.probe.execRaw = () => assert.fail("read must not start Commander");
+    const result = await call("read_memory", args);
+    assert.equal(result.isError, true);
+    assert.match(result.content[0].text, /gdb_connect/);
+  });
+
+  test("reads through the connected GDB session", async () => {
+    const { internal, call } = subject(undefined, "NRF52840_XXAA");
+    internal.gdb.isConnected = () => true;
+    internal.gdb.command = async (command: string) => {
+      assert.equal(command, "x/4bx 0x20000000");
+      return ok("0x20000000:\t0x01\t0x00\t0x00\t0x00");
+    };
+    internal.probe.execRaw = () => assert.fail("read must not start Commander");
+    const result = await call("read_memory", args);
+    assert.equal(result.isError, undefined);
+    assert.match(result.content[0].text, /0x20000000: 01 00 00 00/);
+  });
+});
+
 describe("Cortex-M crash reports", () => {
   function crash(regs: string, cfsr = 0x10000, stackedXpsr = 0x01000000) {
     const { internal, call } = subject(undefined, "NRF52840_XXAA");

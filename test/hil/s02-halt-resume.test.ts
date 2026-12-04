@@ -78,6 +78,18 @@ describe("S2a — JLinkExe path: state does not persist between calls", { skip }
     assert.equal(reg(regs, "MSP"), FIXTURE.INITIAL_MSP);
   });
 
+  test("direct memory reads preserve the running fixture's accumulated counter", async () => {
+    await hil.expectOk("reset", { halt: false });
+    // Give the counter a head start so a reset on the second attach is visible.
+    await sleep(750);
+    const args = { address: hex(FIXTURE.COUNTER_ADDR), length: 4 };
+    const first = word32(await hil.expectOk("read_memory", args));
+    await sleep(100);
+    const second = word32(await hil.expectOk("read_memory", args));
+    assert.ok(first !== null && first > 0 && second !== null && second > first,
+      `expected two increasing samples, got ${first} and ${second}`);
+  });
+
   test("KNOWN LIMITATION: the core keeps running between two calls", async () => {
     // The fixture's spin loop increments R1 forever. Halt, read it, read it
     // again: on a session that held the halt these would match. Here they do

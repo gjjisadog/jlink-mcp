@@ -95,12 +95,11 @@ back to `set_device` exactly as written.
 
 ## The halt rule
 
-**Reading a running target is impossible, not slow.** The GDB server is a
-synchronous remote: while the target runs it stops reading commands, and reads
-are refused rather than queued.
 
-So every inspection is: halt → read → resume. If a read comes back refused,
-that is not a flaky probe, it is you asking at the wrong moment.
+The GDB server is synchronous. While the target runs, GDB refuses memory reads.
+With the J-Link GDB server stopped, use `read_memory` to sample RAM counters on
+a running Cortex-M. Direct reads disable target initialization and reset retries.
+For inspections through GDB, halt → read → resume.
 
 Two traps:
 

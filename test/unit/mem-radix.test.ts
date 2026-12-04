@@ -1,6 +1,10 @@
-import { test, describe } from "node:test";
+import { test, describe, TestContext } from "node:test";
 import assert from "node:assert/strict";
+import childProcess from "node:child_process";
+import { EventEmitter } from "node:events";
+import { PassThrough } from "node:stream";
 import { JLinkBackend } from "../../src/probe/jlink";
+import { ProbeErrorCode } from "../../src/probe/backend";
 import { ProcessManager } from "../../src/utils/process-manager";
 
 /**
@@ -55,7 +59,7 @@ describe("readMemory emits an explicit hex byte count", () => {
     });
   }
 
-  test("the DHCSR preflight read uses the same hex form", async () => {
+  test("a direct DHCSR read uses the same hex form", async () => {
     const { cmds, backend } = capture();
     await backend.readMemory(0xe000edf0, 4);
     assert.equal(cmds[cmds.length - 1][0], "mem 0xe000edf0, 4");
@@ -67,5 +71,59 @@ describe("readMemory emits an explicit hex byte count", () => {
     assert.equal(parseInt("20", 16), 32);
     assert.equal(parseInt("256", 16), 598);
     assert.equal(parseInt("64", 16), 100);
+  });
+});
+
+describe("direct J-Link memory reads", () => {
+  function fakeCommander(t: TestContext, output: string, exitCode: number) {
+    const launches: { args: string[]; script: string }[] = [];
+    t.mock.method(childProcess, "spawn", (_exe: string, args: string[]) => {
+      const launch = { args, script: "" };
+      launches.push(launch);
+      const proc = Object.assign(new EventEmitter(), {
+        stdin: new PassThrough(), stdout: new PassThrough(), stderr: new PassThrough(),
+      });
+      proc.stdin.on("data", (chunk) => { launch.script += chunk.toString(); });
+      proc.stdin.on("end", () => {
+        proc.stdout.end(output);
+        proc.emit("close", exitCode);
+      });
+      return proc;
+    });
+    return launches;
+  }
+
+  test("two samples each attach once with initialization and reset retries disabled", async (t) => {
+    const launches = fakeCommander(t, "J-Link>20000000 = 01 00 00 00  ....\n", 0);
+    const probe = new JLinkBackend({ device: "NRF52840_XXAA", serialNumber: "12345", speed: 1000 }, new ProcessManager());
+
+    for (let sample = 0; sample < 2; sample++) {
+      const result = await probe.readMemory(0x20000000, 4);
+      assert.equal(result.success, true);
+      assert.equal(probe.parseMemoryDump(result.rawOutput)[0].hex, "01 00 00 00");
+    }
+    assert.equal(launches.length, 2);
+    for (const { args, script } of launches) {
+      assert.deepEqual(args, ["-NoGui", "1", "-device", "NRF52840_XXAA", "-if", "SWD", "-speed", "1000",
+        "-AutoConnect", "0", "-SelectEmuBySN", "12345", "-ExitOnError", "1"]);
+      assert.equal(script, "exec ForceAttachTarget=1\nexec InhibitConnectRetries=1\nconnect\nmem 0x20000000, 4\nexit\n");
+    }
+  });
+
+  test("a failed attach returns an error without retrying or invoking reset recovery", async (t) => {
+    const launches = fakeCommander(t, "Cannot connect to target.\n", 1);
+    const probe = new JLinkBackend({ device: "NRF52840_XXAA" }, new ProcessManager());
+    const result = await probe.readMemory(0x20000000, 4);
+    assert.equal(result.success, false);
+    assert.equal(result.errorCode, ProbeErrorCode.TARGET_UNREACHABLE);
+    assert.equal(launches.length, 1);
+  });
+
+  test("an explicit reset still sends the reset command", async (t) => {
+    const launches = fakeCommander(t, "Resetting target\n", 0);
+    const probe = new JLinkBackend({ device: "NRF52840_XXAA" }, new ProcessManager());
+    assert.equal((await probe.reset()).success, true);
+    assert.equal(launches.length, 1);
+    assert.equal(launches[0].script, "r\ngo\nexit\n");
   });
 });

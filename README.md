@@ -282,6 +282,11 @@ as `svdFile`. Vendors publish one per part.
 | `read_register` | Read specific register (PC, SP, R0-R12, etc.) |
 | `read_variable` | Variable address, type and bounded value from GDB symbols; halt first |
 
+To sample counters in RAM while Cortex-M firmware runs, use `read_memory`
+with the J-Link GDB server stopped. Each call requests a direct attach with
+target initialization and reset retries disabled. If a GDB client is already
+connected, `read_memory` uses that session and requires the core to be halted.
+
 ### Flash
 
 | Tool | Description |
