@@ -133,7 +133,7 @@ under its original MIT license. Downloadable packages are available in
 Install the bundled server without cloning or building the source:
 
 ```bash
-npm install --global https://github.com/gjjisadog/jlink-mcp/releases/download/v0.10.0/jlink-mcp-0.10.0.tgz
+npm install --global https://github.com/gjjisadog/jlink-mcp/releases/download/v0.11.0/jlink-mcp-0.11.0.tgz
 codex mcp add jlink-mcp -- jlink-mcp
 ```
 
@@ -143,8 +143,8 @@ path supplied through `GDB_PATH` in your MCP configuration.
 
 ### Windows x64 offline installer
 
-Download `jlink-mcp-0.10.0-windows-x64.zip` from the
-[Windows release](https://github.com/gjjisadog/jlink-mcp/releases/tag/v0.10.0),
+Download `jlink-mcp-0.11.0-windows-x64.zip` from the
+[Windows release](https://github.com/gjjisadog/jlink-mcp/releases/tag/v0.11.0),
 extract it, and run `install.cmd`. The ZIP includes the Node.js runtime and
 bundled server, so installation needs no network access, npm, or administrator
 rights. It registers with Codex when the Codex CLI is available and also
@@ -231,7 +231,7 @@ For live variable sampling on a Cortex-M target with SEGGER J-Link GDB Server:
 
 The **外设寄存器** selector accepts SVD paths such as `UARTE0.ENABLE` after `set_svd_path`. Registers marked write-only or with known read side effects are excluded. The CPU register table shows the most recent **halted** sample and its timestamp. Pausing page refresh only pauses sampling. A session supports up to 16 watch items per page. Sampling requires a server that accepts the auxiliary client and a target that supports background memory access. [SEGGER memory access modes](https://kb.segger.com/Memory_accesses)
 
-## Tools (55)
+## Tools (56)
 
 ### Workflow Tools (start here)
 
@@ -276,6 +276,7 @@ as `svdFile`. Vendors publish one per part.
 
 | Tool | Description |
 |------|-------------|
+| `read_mmio` | Read explicit-width peripheral values with provenance and optional firmware snapshot comparison |
 | `read_memory` | Read memory at address (clean hex dump output) |
 | `write_memory` | Write 32-bit value to address |
 | `read_registers` | All CPU registers in compact format |
@@ -504,7 +505,7 @@ src/
 │   ├── blackmagic.ts   # Black Magic Probe implementation
 │   └── factory.ts      # Probe creation from config
 ├── mcp/
-│   ├── server.ts       # MCP server (55 tools, 4 resources, 4 prompts)
+│   ├── server.ts       # MCP server (56 tools, 4 resources, 4 prompts)
 │   └── standalone.ts   # Standalone entry (stdio transport)
 ├── rtt/
 │   └── rtt-client.ts   # RTT client with ANSI stripping + Zephyr log parsing
@@ -676,3 +677,47 @@ MIT - see [LICENSE](LICENSE)
 <p align="center">
   Built by <a href="https://github.com/thesprkfactory">The Sprk Factory</a>
 </p>
+
+### Reliable MMIO access
+
+`read_memory` keeps byte-oriented RAM/Flash/RTT reads. For J-Link peripherals use:
+
+```json
+{"address":"0x58024444","width":32,"count":1,"includeRaw":true}
+```
+
+Pass this to `read_mmio`. It uses Commander `mem8/16/32` or connected, halted
+GDB `monitor memU8/U16/U32`, validating success, addresses and exact length.
+`count` is the number of items. An optional Commander `zone` selects a memory
+zone; GDB rejects zones rather than switching transports. No reset, recovery or
+automatic repeated MMIO samples are performed. Unsupported backends/widths fail
+explicitly. SVD tools use the same layer and each register's width.
+
+Results include `values`, `accessWidth`, `transport`, `commands`, `targetState`,
+`confidence` and warnings. Raw responses are opt-in. Direct sample state and the
+default MEM-AP path are unknown; Commander may halt where target access requires
+it. GDB state is the last observed session state, not an independent measurement.
+A multi-item read is not atomic. See [SEGGER Commander](https://kb.segger.com/J-Link_Commander)
+and [GDB monitor commands](https://kb.segger.com/J-Link_GDB_Server).
+
+For CPU comparison, supply `verify: true` and `snapshotAddress`, pointing to a
+stable firmware-produced RAM array of packed little-endian values of the same
+width/count. The tool reads MMIO once and compares the snapshot, without
+executing target code. `snapshot-matched` qualifies agreement only; the caller
+must establish freshness/coherence. Conflicts return `MMIO_READ_MISMATCH`.
+
+The GD32H779 bench regression never flashes/resets; it explicitly connects GDB
+and halts during its second phase. Run only on a board safe to halt, with the
+reported firmware configuration (RCU_APB2EN bit4 set, USART0_CTL0=0x801D,
+USART0_BAUD=0x14) and three stable CPU snapshot words:
+
+```sh
+npm run compile
+npx tsc -p tsconfig.test.json
+HIL_GD32H779=1 GD32_JLINK_DEVICE=GD32H779ZWT7 \
+GD32_MMIO_SNAPSHOTS=0x20001000,0x20001004,0x20001008 \
+node --test out-test/test/hil/s03-gd32h779-mmio.test.js
+```
+
+Replace device and RAM addresses with the actual board configuration. Existing
+nRF52840 HIL suites flash/reset their fixture; run the GD32 file alone.

@@ -1,6 +1,6 @@
 import { spawn } from "child_process";
 import { once } from "events";
-import { ProbeBackend, ProbeState, ProbeErrorCode, CommandResult, GDBServerInfo, parseLittleEndian32 } from "./backend";
+import { ProbeBackend, ProbeState, ProbeErrorCode, CommandResult, GDBServerInfo, parseLittleEndian32, MmioWidth, MmioReadResult } from "./backend";
 import { ProcessManager } from "../utils/process-manager";
 import { log, logError, logRaw } from "../utils/logger";
 import * as path from "path";
@@ -578,6 +578,54 @@ export class JLinkBackend extends ProbeBackend {
       return this.execRaw([cmd], undefined, { attachOnly: true });
     }, true);
   }
+  async readMmio(address: number, width: MmioWidth, count = 1, zone?: string): Promise<MmioReadResult> {
+    const result: MmioReadResult = { success: false, rawOutput: "", output: "", address: `0x${address.toString(16)}`,
+      accessWidth: width, values: [], transport: "jlink-commander", commands: [], targetState: "unknown",
+      confidence: "unverified", warning: "Debugger observation is not independently verified. Direct access state and MEM-AP are unknown; J-Link may halt if required by the target. Multiple items are not an atomic snapshot." };
+    const fail = (errorCode: ProbeErrorCode, error: string) => ({ ...result, success: false, errorCode, error });
+    if (![8, 16, 32].includes(width) || !Number.isInteger(address) || address < 0 ||
+        !Number.isInteger(count) || count < 1 || count * (width / 8) > 4096 ||
+        address % (width / 8) !== 0 || address + count * (width / 8) > 0x100000000 ||
+        (zone !== undefined && !/^[A-Za-z0-9_ ()-]{1,80}$/.test(zone)))
+      return fail(ProbeErrorCode.MMIO_INVALID_REQUEST, "Invalid MMIO address, alignment, width, count or zone");
+    return this.acquireLock(async () => {
+      if (this.gdbBridge?.isConnected()) {
+        result.transport = "jlink-gdb";
+        result.targetState = this.gdbBridge.getStatus?.().targetState ?? "unknown";
+        if (zone) return fail(ProbeErrorCode.MMIO_UNSUPPORTED, "Memory zones are supported only by Commander; GDB will not be displaced.");
+        if (result.targetState !== "halted" || !this.gdbBridge.inspectStopped)
+          return fail(ProbeErrorCode.MMIO_READ_FAILED, "MMIO requires an existing halted GDB session; halt explicitly if safe.");
+        for (let i = 0; i < count; i++) {
+          const at = address + i * width / 8;
+          const command = `monitor memU${width} 0x${at.toString(16)}`;
+          result.commands.push(command);
+          const raw = await this.gdbBridge.inspectStopped(command);
+          result.rawOutput += raw.output + "\n";
+          if (!raw.success) return fail(ProbeErrorCode.MMIO_READ_FAILED, raw.error || "GDB MMIO read failed");
+          const matches = [...raw.output.matchAll(/Reading from address (0x[0-9a-f]+) \(Data = (0x[0-9a-f]+)\)/gi)];
+          if (matches.length !== 1) return fail(ProbeErrorCode.MMIO_LENGTH_MISMATCH, "Expected exactly one monitor value");
+          if (Number(matches[0][1]) !== at) return fail(ProbeErrorCode.MMIO_ADDRESS_MISMATCH, "Unexpected monitor address");
+          const value = Number(matches[0][2]);
+          if (value >= 2 ** width) return fail(ProbeErrorCode.MMIO_LENGTH_MISMATCH, "Monitor value exceeds access width");
+          result.values.push(`0x${value.toString(16).padStart(width / 4, "0")}`);
+        }
+      } else {
+        if (this.isGDBServerRunning()) return fail(ProbeErrorCode.PROBE_BUSY, "J-Link is in use by GDB. Use gdb_connect and halt explicitly if safe.");
+        const command = `mem${width} ${zone ? zone + ":" : ""}0x${address.toString(16)}, ${count.toString(16)}`;
+        result.commands.push(command);
+        const raw = await this.execRaw([command], undefined, { attachOnly: true });
+        result.rawOutput = raw.rawOutput;
+        const checked = this.validateMemoryRead(raw, address, count * width / 8);
+        if (!checked.success) return fail(checked.errorCode!, checked.error || "Invalid MMIO data");
+        for (let i = 0; i < checked.bytes.length; i += width / 8) {
+          const hex = checked.bytes.slice(i, i + width / 8).reverse().join("");
+          result.values.push(`0x${hex.toLowerCase()}`);
+        }
+      }
+      return { ...result, success: true, output: result.values.join(" ") };
+    });
+  }
+
   async writeMemory(address: number, value: number): Promise<CommandResult> {
     if (this.useGdb()) {
       return this.runViaGdb(`set {unsigned int}0x${address.toString(16)} = 0x${value.toString(16)}`, 5000);
@@ -641,8 +689,16 @@ export class JLinkBackend extends ProbeBackend {
    * consumers like `readFaultRegisters` / `parseMemoryDump` don't need to
    * care which channel served the read.
    */
-  private async readMemoryViaGdb(address: number, length: number): Promise<CommandResult> {
-    const raw = await this.gdbBridge!.command(`x/${length}bx 0x${address.toString(16)}`, 5000);
+  async readSnapshot(address: number, length: number): Promise<CommandResult> {
+    if (!this.gdbBridge?.isConnected()) return this.readMemory(address, length);
+    return this.readMemoryViaGdb(address, length, true);
+  }
+
+  private async readMemoryViaGdb(address: number, length: number, stoppedOnly = false): Promise<CommandResult> {
+    const command = `x/${length}bx 0x${address.toString(16)}`;
+    const raw = stoppedOnly
+      ? await this.gdbBridge!.inspectStopped!(command)
+      : await this.gdbBridge!.command(command, 5000);
     const normalized = raw.output
       .split("\n")
       .map((line) => {

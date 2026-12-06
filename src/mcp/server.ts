@@ -1,7 +1,7 @@
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
 import { z } from "zod";
-import { ProbeBackend, parseLittleEndian32 } from "../probe/backend";
+import { ProbeBackend, ProbeErrorCode, MmioWidth, parseLittleEndian32 } from "../probe/backend";
 import { packageVersion } from "../utils/version";
 import { createProbeBackend, JLinkBackend, ProbeFactoryConfig } from "../probe/factory";
 import { unlockMethod } from "../probe/unlock";
@@ -639,6 +639,63 @@ export class JLinkMcpServer {
       }
     );
 
+    this.server.tool("read_mmio",
+      "Read MMIO using explicit 8/16/32-bit accesses. Never resets, retries or connects GDB. Direct J-Link may halt if the target requires it. verify compares a user-provided firmware RAM snapshot without repeating the MMIO read; snapshot freshness must be checked separately.",
+      {
+        address: z.string().regex(/^(?:0x)?[0-9a-fA-F]{1,8}$/),
+        width: z.union([z.literal(8), z.literal(16), z.literal(32)]),
+        count: z.number().int().min(1).max(4096).default(1),
+        verify: z.boolean().default(false),
+        snapshotAddress: z.string().regex(/^(?:0x)?[0-9a-fA-F]{1,8}$/).optional()
+          .describe("Address of firmware-produced packed little-endian RAM values in the same order and width. Firmware must make the snapshot stable and fresh."),
+        includeRaw: z.boolean().default(false),
+        zone: z.string().optional(),
+      },
+      async ({ address, width, count = 1, verify = false, snapshotAddress, includeRaw = false, zone }) => {
+        const g = await this.requireDevice(); if (g) return g;
+        // Validate snapshot parameters before any potentially destructive register read.
+        const addr = parseInt(address, 16);
+        const snapshot = snapshotAddress === undefined ? undefined : parseInt(snapshotAddress, 16);
+        const length = count * width / 8;
+        if (!/^(?:0x)?[0-9a-f]{1,8}$/i.test(address) || (verify &&
+            (snapshot === undefined || !Number.isInteger(snapshot) || snapshot % (width / 8) !== 0 ||
+             snapshot + length > 0x100000000 || (snapshot < addr + length && snapshot + length > addr))))
+          return { isError: true, content: [{ type: "text", text: "verify requires a valid, nonoverlapping firmware RAM snapshotAddress." }] };
+        const r = await probe.readMmio(addr, width, count, zone);
+        let cpuValues: string[] | undefined;
+        let snapshotRaw: string | undefined;
+        if (r.success && verify) {
+          const raw = probe instanceof JLinkBackend
+            ? await probe.readSnapshot(snapshot!, length)
+            : await probe.readMemory(snapshot!, length);
+          snapshotRaw = raw.rawOutput;
+          const checked = probe.validateMemoryRead(raw, snapshot!, length);
+          if (!checked.success) {
+            r.success = false;
+            r.errorCode = checked.errorCode;
+            r.error = "CPU snapshot read failed: " + checked.error;
+          } else {
+            cpuValues = [];
+            for (let i = 0; i < checked.bytes.length; i += width / 8)
+              cpuValues.push("0x" + checked.bytes.slice(i, i + width / 8).reverse().join("").toLowerCase());
+            if (cpuValues.some((value, i) => value !== r.values[i])) {
+              r.success = false;
+              r.confidence = "conflicting";
+              r.errorCode = ProbeErrorCode.MMIO_READ_MISMATCH;
+              r.error = "Probe values conflict with the firmware snapshot; check snapshot freshness and sampling times before changing firmware.";
+            } else r.confidence = "snapshot-matched";
+            r.warning += " Firmware snapshot freshness and coherence are caller-provided, not independently verified.";
+          }
+        }
+        const { rawOutput, output, ...data } = r;
+        const response = { ...data, value: count === 1 && r.success ? r.values[0] : undefined,
+          cpuValues, probeValue: count === 1 && r.confidence === "conflicting" ? r.values[0] : undefined,
+          cpuValue: count === 1 ? cpuValues?.[0] : undefined, snapshotAddress: verify ? snapshotAddress : undefined,
+          rawOutput: includeRaw ? rawOutput : undefined, snapshotRaw: includeRaw ? snapshotRaw : undefined };
+        return { isError: !r.success, content: [{ type: "text", text: JSON.stringify(response, null, 2) }] };
+      }
+    );
+
     this.server.tool("write_memory", "Write a 32-bit value to memory",
       {
         address: z.string().describe("Hex address"),
@@ -801,7 +858,6 @@ export class JLinkMcpServer {
         if (why) return { content: [{ type: "text", text: why + this.hint("svd",
           "Set SVD_PATH (or jlinkMcp.svdPath) to a CMSIS-SVD file for this part to get named fields and decoded values.") }] };
         const g = await this.requireDevice(); if (g) return g;
-        await this.ensureGdbSession();
 
         const p = this.svd.findPeripheral(peripheral);
         if (!p) {
@@ -827,9 +883,10 @@ export class JLinkMcpServer {
         chosen = chosen.slice(0, MAX);
 
         const out: string[] = [`${p.name} @ 0x${p.baseAddress.toString(16).toUpperCase().padStart(8, "0")}`];
-        out.push(...await this.readPeripheralRegisters(chosen));
+        const sampled = await this.readPeripheralRegisters(chosen);
+        out.push(...sampled.lines);
         if (truncated) out.push(`\n(showing first ${MAX} registers; pass \`registers\` to narrow)`);
-        return { content: [{ type: "text", text: out.join("\n") }] };
+        return { isError: sampled.failed, content: [{ type: "text", text: out.join("\n") }] };
       }
     );
 
@@ -859,15 +916,15 @@ export class JLinkMcpServer {
           v = parsed >>> 0;
         } else {
           const g = await this.requireDevice(); if (g) return g;
-          await this.ensureGdbSession();
-          const r = await probe.readMemory(reg.address, 4);
-          const bytes = probe.parseMemoryDump(r.rawOutput).flatMap((d) => d.hex.split(/\s+/)).filter(Boolean);
-          if (bytes.length < 4) {
-            return { content: [{ type: "text", text: `Could not read ${reg.name}: ${JLinkMcpServer.resultText(r, "no data")}` }] };
-          }
-          v = parseLittleEndian32(bytes, 0);
+          if (/^write-only$/i.test(reg.access ?? ""))
+            return { isError: true, content: [{ type: "text", text: `${reg.name} is write-only; no read performed.` }] };
+          const r = await probe.readMmio(reg.address, reg.size as MmioWidth);
+          if (!r.success) return { isError: true, content: [{ type: "text", text:
+            `Could not read ${reg.name}: ${JLinkMcpServer.resultText(r, "no data")}` }] };
+          v = Number(r.values[0]);
         }
         const text = formatDecoded(reg, v, decodeValue(reg, v)) +
+          (value === undefined ? "\nConfidence: unverified debugger observation; sampling state/path may differ from CPU access." : "") +
           (reg.description ? `\n\n${reg.description.replace(/\s+/g, " ")}` : "");
         return { content: [{ type: "text", text }] };
       }
@@ -1500,48 +1557,32 @@ export class JLinkMcpServer {
     return fallback;
   }
 
-  private async readPeripheralRegisters(registers: SvdRegister[]): Promise<string[]> {
+  private async readPeripheralRegisters(registers: SvdRegister[]): Promise<{ lines: string[]; failed: boolean }> {
     const probe = this.probe;
     const output: string[] = [];
+    let failed = false;
     const canBatch = (reg: SvdRegister) => reg.size === 32 && reg.address % 4 === 0 &&
       /^(read-only|read-write|read-writeOnce)$/i.test(reg.access ?? "") && !reg.hasReadAction;
-    const format = (reg: SvdRegister, bytes: string[], offset: number) => {
-      const value = parseLittleEndian32(bytes, offset);
-      return formatDecoded(reg, value, decodeValue(reg, value));
-    };
-
     for (let start = 0; start < registers.length;) {
       const first = registers[start];
       let end = start + 1;
       if (probe instanceof JLinkBackend && canBatch(first)) {
-        // Preserve read order and keep gaps, unselected addresses and side effects out of the transfer.
         while (end < registers.length && canBatch(registers[end]) &&
                registers[end].address === first.address + (end - start) * 4) end++;
       }
-      if (end > start + 1) {
-        const length = (end - start) * 4;
-        const result = await probe.readMemory(first.address, length);
-        const bytes: string[] = [];
-        for (const line of probe.parseMemoryDump(result.rawOutput)) {
-          if (Number(line.address) !== first.address + bytes.length) break;
-          bytes.push(...line.hex.split(/\s+/));
-        }
-        if (result.success && bytes.length === length) {
-          for (let i = start; i < end; i++) output.push(format(registers[i], bytes, (i - start) * 4));
-          start = end;
-          continue;
-        }
-      }
-      // A failed block may include readable registers. Retry them individually.
-      for (const reg of registers.slice(start, end)) {
-        const result = await probe.readMemory(reg.address, 4);
-        const bytes = probe.parseMemoryDump(result.rawOutput).flatMap(({ hex }) => hex.split(/\s+/));
-        output.push(bytes.length >= 4 ? format(reg, bytes, 0)
+      const result = await probe.readMmio(first.address, first.size as MmioWidth, end - start);
+      failed ||= !result.success;
+      // Never retry a partially completed transfer: a register may have read side effects.
+      for (let i = start; i < end; i++) {
+        const reg = registers[i];
+        output.push(result.success
+          ? formatDecoded(reg, Number(result.values[i - start]), decodeValue(reg, Number(result.values[i - start])))
           : `${reg.name}: could not read — ${JLinkMcpServer.resultText(result, "no data")}`);
       }
+      output.push(`  Confidence: ${result.confidence}; state: ${result.targetState}; transport: ${result.transport}; width: ${result.accessWidth}; commands: ${result.commands.join("; ")}`);
       start = end;
     }
-    return output;
+    return { lines: output, failed };
   }
 
   private queueProgramming<T>(operation: () => Promise<T>): Promise<T> {

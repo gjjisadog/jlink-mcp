@@ -31,6 +31,12 @@ export enum ProbeErrorCode {
   RTT_NOT_AVAILABLE = "RTT_NOT_AVAILABLE",
   TIMEOUT = "TIMEOUT",
   PROBE_BUSY = "PROBE_BUSY",
+  MMIO_INVALID_REQUEST = "MMIO_INVALID_REQUEST",
+  MMIO_UNSUPPORTED = "MMIO_UNSUPPORTED",
+  MMIO_READ_FAILED = "MMIO_READ_FAILED",
+  MMIO_ADDRESS_MISMATCH = "MMIO_ADDRESS_MISMATCH",
+  MMIO_LENGTH_MISMATCH = "MMIO_LENGTH_MISMATCH",
+  MMIO_READ_MISMATCH = "MMIO_READ_MISMATCH",
 }
 
 export interface CommandResult {
@@ -46,6 +52,18 @@ export interface CommandResult {
   lastSuccessfulStage?: string;
   /** Suggested recovery action */
   suggestedAction?: string;
+}
+
+export type MmioWidth = 8 | 16 | 32;
+export interface MmioReadResult extends CommandResult {
+  address: string;
+  accessWidth: MmioWidth;
+  values: string[];
+  transport: string;
+  commands: string[];
+  targetState: "running" | "halted" | "unknown";
+  confidence: "unverified" | "snapshot-matched" | "conflicting";
+  warning: string;
 }
 
 export interface MemoryDumpLine {
@@ -84,6 +102,8 @@ export type ProbeType = "jlink" | "openocd" | "blackmagic" | "probe-rs";
  */
 export interface GdbBridge {
   isConnected(): boolean;
+  getStatus?(): { targetState: "running" | "halted" | "unknown" };
+  inspectStopped?(cmd: string): Promise<{ success: boolean; output: string; error?: string }>;
   command(cmd: string, timeout?: number): Promise<{
     success: boolean;
     output: string;
@@ -303,6 +323,30 @@ export abstract class ProbeBackend {
   // ── Memory ───────────────────────────────────────────────────────
 
   abstract readMemory(address: number, length: number): Promise<CommandResult>;
+  /** Fail closed for backends without a width-guaranteed MMIO implementation. */
+  async readMmio(address: number, width: MmioWidth, count = 1, zone?: string): Promise<MmioReadResult> {
+    return { success: false, rawOutput: "", output: "", errorCode: ProbeErrorCode.MMIO_UNSUPPORTED,
+      error: "Width-specific MMIO access is not supported by this backend.", address: `0x${address.toString(16)}`,
+      accessWidth: width, values: [], transport: this.type, commands: [], targetState: "unknown",
+      confidence: "unverified", warning: "No MMIO observation was obtained." };
+  }
+
+  /** Validate status, every returned address and the exact transfer length before decoding. */
+  validateMemoryRead(result: CommandResult, address: number, length: number): CommandResult & { bytes: string[] } {
+    const fail = (errorCode: ProbeErrorCode, error: string) =>
+      ({ ...result, success: false, errorCode, error, bytes: [] });
+    if (!result.success) return fail(result.errorCode ?? ProbeErrorCode.MMIO_READ_FAILED, result.error || "Memory read failed");
+    const bytes: string[] = [];
+    for (const line of this.parseMemoryDump(result.rawOutput)) {
+      if (Number(line.address) !== address + bytes.length)
+        return fail(ProbeErrorCode.MMIO_ADDRESS_MISMATCH, "Memory reply has an unexpected or noncontiguous address");
+      bytes.push(...line.hex.split(/\s+/).filter(Boolean));
+    }
+    if (bytes.length !== length) return fail(ProbeErrorCode.MMIO_LENGTH_MISMATCH,
+      `Expected ${length} bytes, received ${bytes.length}`);
+    return { ...result, bytes };
+  }
+
   abstract writeMemory(address: number, value: number): Promise<CommandResult>;
 
   // ── Registers ────────────────────────────────────────────────────
@@ -542,6 +586,12 @@ export abstract class ProbeBackend {
     const ocdWordRe = /^(0x[\da-f]+):\s+([\da-f]{8}(?:\s+[\da-f]{8})*)\s*$/i;
 
     for (const line of raw.split(/\r?\n/)) {
+      const wide = line.match(/^(?:J-Link>)?(?:0x)?([0-9a-f]{8})\s*[=:]\s*((?:[0-9a-f]{8}(?:\s+[0-9a-f]{8})*)|(?:[0-9a-f]{4}(?:\s+[0-9a-f]{4})*))\s*$/i);
+      if (wide) {
+        results.push({ address: `0x${wide[1]}`, hex: wide[2].trim().split(/\s+/)
+          .map(word => word.match(/../g)!.reverse().join(" ")).join(" "), ascii: "" });
+        continue;
+      }
       const jlinkMatch = line.match(jlinkRe);
       if (jlinkMatch) {
         results.push({ address: `0x${jlinkMatch[1]}`, hex: jlinkMatch[2].trim(), ascii: (jlinkMatch[3] || "").trim() });

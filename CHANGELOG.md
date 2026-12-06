@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.11.0
+
+- Add explicit-width J-Link MMIO reads, strict response validation and optional firmware snapshot comparison.
+- Route SVD reads through MMIO, honor register widths and refuse decoding failed reads.
+- Add opt-in GD32H779 bench comparison and confidence rules for peripheral diagnosis.
+
+
 ## 0.10.0
 
 - Resolve the Cortex-M exception frame using EXC_RETURN and map its stacked PC to source with the loaded debug ELF.

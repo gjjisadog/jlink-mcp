@@ -457,12 +457,14 @@ describe("batched J-Link peripheral reads", () => {
       access: "read-only", size: 32, fields: [], ...reg, address: base + reg.offset,
     })) });
     const reads: number[][] = [];
-    internal.probe.readMemory = async (address: number, length: number) => {
+    internal.probe.execRaw = async (commands: string[]) => {
+      const match = commands[0].match(/mem(8|16|32) 0x([0-9a-f]+), ([0-9a-f]+)/)!;
+      const address = parseInt(match[2], 16), length = parseInt(match[3], 16) * Number(match[1]) / 8;
       reads.push([address - base, length]);
       const value = (address - base).toString(16).padStart(2, "0");
       const line = `${address.toString(16)} = ${value} 00 00 00`;
       const next = `${(address + 4).toString(16)} = AB 00 00 00`;
-      return { success: true, rawOutput: length === 8 ? `${line}\n${next}` : line };
+      return { success: true, rawOutput: length === 8 ? `${line}\n${next}` : length === 2 ? `${address.toString(16)} = 0010` : line };
     };
     return { internal, call, reads };
   }
@@ -474,19 +476,67 @@ describe("batched J-Link peripheral reads", () => {
       { name: "G", offset: 32 },
     ]);
     const result = await call("read_peripheral", { peripheral: "P" });
-    assert.deepEqual(reads, [[0, 8], [8, 4], [12, 4], [16, 4], [24, 4], [32, 4]]);
+    assert.deepEqual(reads, [[0, 8], [8, 4], [12, 4], [16, 2], [24, 4], [32, 4]]);
     assert.match(result.content[0].text, /A @ 0x40000000 = 0x00000000[\s\S]*B @ 0x40000004 = 0x000000AB/);
   });
 
-  test("falls back to individual reads when a block reply omits an address", async () => {
+  test("rejects a malformed block without repeating any register read", async () => {
     const { internal, call, reads } = setup([{ name: "A", offset: 0 }, { name: "B", offset: 4 }]);
-    const readMemory = internal.probe.readMemory;
-    internal.probe.readMemory = async (address: number, length: number) => {
-      const result = await readMemory(address, length);
-      return length === 8 ? { ...result, rawOutput: result.rawOutput.replace("40000004", "40000008") } : result;
+    const readMemory = internal.probe.execRaw;
+    internal.probe.execRaw = async (commands: string[]) => {
+      const result = await readMemory(commands);
+      return commands[0].endsWith(", 2") ? { ...result, rawOutput: result.rawOutput.replace("40000004", "40000008") } : result;
     };
     const result = await call("read_peripheral", { peripheral: "P" });
-    assert.deepEqual(reads, [[0, 8], [0, 4], [4, 4]]);
-    assert.match(result.content[0].text, /B @ 0x40000004 = 0x00000004/);
+    assert.deepEqual(reads, [[0, 8]]);
+    assert.match(result.content[0].text, /B: could not read/);
+    assert.doesNotMatch(result.content[0].text, /B @/);
+  });
+});
+
+
+describe("MMIO tool and SVD trust boundary", () => {
+  function setup() {
+    const s = subject(undefined, "NRF52840_XXAA");
+    s.internal.probe.execRaw = async () => ({ success: true, rawOutput: "58024444 = 00000000", output: "" });
+    return s;
+  }
+  test("real zero is unverified; raw is opt-in", async () => {
+    const { call } = setup();
+    const r = body(await call("read_mmio", { address: "0x58024444", width: 32 }));
+    assert.equal(r.value, "0x00000000");
+    assert.equal(r.confidence, "unverified");
+    assert.equal(r.rawOutput, undefined);
+    assert.deepEqual(r.commands, ["mem32 0x58024444, 1"]);
+  });
+  test("snapshot mismatch fails, match is qualified, and MMIO is read once", async () => {
+    for (const value of ["00", "10"]) {
+      const { internal, call } = setup();
+      let reads = 0;
+      internal.probe.execRaw = async () => { reads++; return { success: true, rawOutput: "58024444 = 00000000", output: "" }; };
+      internal.probe.readMemory = async () => ({ success: true, rawOutput: `20000000 = ${value} 00 00 00`, output: "" });
+      const r = body(await call("read_mmio", { address: "0x58024444", width: 32, verify: true, snapshotAddress: "0x20000000", includeRaw: true }));
+      assert.equal(reads, 1);
+      assert.deepEqual(r.cpuValues, [value === "00" ? "0x00000000" : "0x00000010"]);
+      assert.equal(r.confidence, value === "00" ? "snapshot-matched" : "conflicting");
+      assert.equal(r.success, value === "00");
+      if (value === "10") assert.equal(r.errorCode, "MMIO_READ_MISMATCH");
+      assert.match(r.rawOutput, /58024444/);
+    }
+  });
+  test("verify without snapshot fails before hardware access", async () => {
+    const { internal, call } = setup();
+    internal.probe.execRaw = () => assert.fail("must not read");
+    assert.equal((await call("read_mmio", { address: "0x58024444", width: 32, verify: true })).isError, true);
+  });
+  test("failed SVD read containing plausible data is not decoded", async () => {
+    const { internal, call } = setup();
+    internal.svd.unavailableReason = () => undefined;
+    internal.svd.findRegister = () => ({ name: "R", address: 0x58024444, size: 32, fields: [] });
+    internal.probe.execRaw = async () => ({ success: false, rawOutput: "58024444 = 00000000", error: "bus fault", output: "" });
+    const r = await call("decode_register", { peripheral: "P", register: "R" });
+    assert.equal(r.isError, true);
+    assert.match(r.content[0].text, /bus fault/);
+    assert.doesNotMatch(r.content[0].text, /= 0x00000000/);
   });
 });

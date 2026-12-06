@@ -119,6 +119,15 @@ describe("direct J-Link memory reads", () => {
     assert.equal(launches.length, 1);
   });
 
+  test("MMIO attaches once without reset, halt or fallback recovery", async (t) => {
+    const launches = fakeCommander(t, "J-Link>58024444 = 00000010\r\n", 0);
+    const probe = new JLinkBackend({ device: "GD32H779ZWT7" }, new ProcessManager());
+    const result = await probe.readMmio(0x58024444, 32);
+    assert.deepEqual(result.values, ["0x00000010"]);
+    assert.equal(launches.length, 1);
+    assert.equal(launches[0].script, "exec ForceAttachTarget=1\nexec InhibitConnectRetries=1\nconnect\nmem32 0x58024444, 1\nexit\n");
+  });
+
   test("an explicit reset still sends the reset command", async (t) => {
     const launches = fakeCommander(t, "Resetting target\n", 0);
     const probe = new JLinkBackend({ device: "NRF52840_XXAA" }, new ProcessManager());

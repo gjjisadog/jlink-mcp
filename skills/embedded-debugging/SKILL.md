@@ -100,6 +100,7 @@ Disable the watchdog during debugging to prevent unexpected resets from skewing 
 The GDB server is synchronous. While the target runs, GDB refuses memory reads.
 With the J-Link GDB server stopped, use `read_memory` to sample RAM counters on
 a running Cortex-M. Direct reads disable target initialization and reset retries.
+
 For inspections through GDB, halt → read → resume.
 
 Two traps:
@@ -129,6 +130,35 @@ to ask the hardware, and it takes one tool call. Some worked examples:
 When two channels disagree, that is information, not noise: if `read_registers`
 and `probe_command { commands: ["halt","regs"] }` report different PCs, the core
 was moving between the two reads.
+
+## MMIO observations and confidence
+
+Use `read_mmio` for external peripheral registers; `read_memory` remains for
+RAM, Flash and RTT. Choose the documented 8/16/32-bit access width and alignment.
+SVD reads use each register's width, reject failed/partial/wrong-address replies,
+and do not retry a failed block. Unsupported widths/backends fail explicitly.
+
+Debugger observations do not automatically equal what the CPU sees. A genuine
+zero is valid, but only after status, address and exact length pass validation.
+`unverified` is the default confidence, including for nonzero values. When a
+confirmed initialization path disagrees with a register read, check width,
+sampling state, memory zone/MEM-AP path and a CPU-produced snapshot first.
+**Do not change HAL, BSP or application code solely because of an unverified zero.**
+
+`read_mmio { address: "0x58024444", width: 32, count: 1, verify: true,
+snapshotAddress: "0x20001000", includeRaw: true }` compares a firmware-provided
+packed little-endian RAM snapshot. Supply the real snapshot address; the example
+is not a known safe buffer. `snapshot-matched` does not establish snapshot
+freshness or simultaneity. A mismatch fails with `MMIO_READ_MISMATCH` and
+`conflicting`; investigate sample timing before assuming an access-path defect.
+
+Never automatically resample read-to-clear/FIFO/read-action registers. Snapshot
+verification performs one MMIO read and one RAM read, without injecting target
+code or changing PC/SRAM. Never halt/reset a control CPU or change peripherals
+without authorization. Reads through GDB require an existing halted session and
+never auto-pause/reconnect. Commander reports state/path as unknown: SEGGER may
+halt for accesses the target cannot service while running. For a safety-critical
+running loop, do not assume attach-only guarantees an uninterrupted CPU.
 
 ## Workflows
 
