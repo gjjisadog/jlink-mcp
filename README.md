@@ -155,6 +155,21 @@ launches and asks for `-JLinkInstallDir` when it finds multiple versions.
 Source-level debugging also requires GDB.
 See [Windows installation details](packaging/windows/README-Windows.md).
 
+### DeepSeek Harness
+
+Download the [DSH plugin archive](https://github.com/gjjisadog/jlink-mcp/releases/download/dsh-v0.11.0/jlink-mcp-0.11.0.tgz)
+and run the following command from the download directory.
+Use a Node.js version supported by DSH and keep `node` on DSH's PATH.
+
+```bash
+dsh plugin --profile web add ./jlink-mcp-0.11.0.tgz
+```
+
+Replace `web` with the profile you use, such as `desktop`. The bundle starts the packaged
+MCP server over stdio and registers the `embedded-debugging` skill.
+Restart the profile, then ask DSH to call `mcp__jlink__check_setup` to check
+your local tools and `mcp__jlink__set_device` to select your target.
+
 ### Upstream installation options
 
 **Claude Code** — from the plugin marketplace. This brings the

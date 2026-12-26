@@ -1,0 +1,19 @@
+- insert:
+    - id: jlink-mcp
+      name: '@deepseek-ai/dsh-mcp-client'
+      config:
+        serverName: jlink
+        transport: stdio
+        command: node
+        args:
+          - !!js process.getBuiltinModule('node:module').createRequire(baseUrl).resolve('jlink-mcp/out/mcp/standalone.js')
+    - id: jlink-mcp-skills
+      name: '@deepseek-ai/dsh-skill-filesystem'
+      config:
+        providerName: jlink-mcp
+        includeDefaultRoots: false
+        customSkillDirs:
+          - !!js >-
+            process.getBuiltinModule('node:path').resolve(
+              process.getBuiltinModule('node:module').createRequire(baseUrl).resolve('jlink-mcp/package.json'),
+              '../skills')

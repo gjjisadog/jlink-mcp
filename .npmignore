@@ -2,6 +2,7 @@ src/
 .vscode/
 .vscode-test/
 .claude/
+.codex-attachments/
 .gitignore
 .vscodeignore
 .npmignore
@@ -27,9 +28,7 @@ CONTRIBUTING.md
 *.js.map
 *.d.ts.map
 
-# The marketplace icon. Declared via package.json "icon" for the VSIX, which
-# is built from .vscodeignore and unaffected by this file; an npm consumer
-# never reads it. 1.5 MB.
+# Keep the full-size README artwork out of npm. DSH loads icon.png (max 256 KiB).
 logo.png
 
 # Nix packaging — for building from source, not for consumers.

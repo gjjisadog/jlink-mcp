@@ -12,7 +12,7 @@
   },
   "version": "0.11.0",
   "publisher": "Klievan",
-  "icon": "logo.png",
+  "icon": "icon.png",
   "license": "MIT",
   "engines": {
     "vscode": "^1.110.0"
@@ -52,8 +52,14 @@
     "openocd",
     "blackmagic",
     "trice",
-    "pigweed"
+    "pigweed",
+    "dsh-plugin"
   ],
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    }
+  },
   "bin": {
     "jlink-mcp": "./out/mcp/standalone.js"
   },
